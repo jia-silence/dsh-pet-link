@@ -30,7 +30,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { GRID_TEXT, nextSlot, poolFor, segmentLabel } from './schedule.js';
+import { GRID_TEXT, SLOT_MINUTES, nextSlot, poolFor, segmentLabel } from './schedule.js';
 
 const ROUTE_PREFIX = '/dsh-pet-7340';
 const DEFAULT_PET = 'main';
@@ -378,6 +378,11 @@ async function tickHealth(ctx, { force = false, ephemeral = false } = {}) {
   const health = healthState();
   if (!health.enabled) return null;
   if (health.mutedUntil > now) return null;
+  // 旧版可能留下 22:30、09:00 这种非钟点时间：先对齐到下一个 :00 / :40
+  if (health.nextAt && !SLOT_MINUTES.includes(new Date(health.nextAt).getMinutes())) {
+    health.nextAt = nextSlot(now);
+    saveHealth({ nextAt: health.nextAt });
+  }
 
   if (!health.nextAt) {
     saveHealth({ nextAt: nextSlot(now) });
@@ -1056,7 +1061,7 @@ export function apply(ctx) {
         ok: true,
         enabled: health.enabled,
         nextAtText: fmt(health.nextAt) || '（还没排）',
-        intervalMinutes: Math.max(1, Math.round((nextSlot(Date.now()) - Date.now()) / 60_000)),
+        intervalMinutes: Math.max(0, Math.round(((health.nextAt || nextSlot(Date.now())) - Date.now()) / 60_000)),
         segmentText: segmentLabel(Date.now()),
         gridText: GRID_TEXT,
         mutedUntilText: health.mutedUntil > Date.now() ? fmt(health.mutedUntil) : '',
