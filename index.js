@@ -19,6 +19,13 @@
  * v0.7.0 健康提醒改钟点制：每小时 :00 和 :40 各一次、全天不停，按半夜/白天/夜间三段
  * 换三套话；右键菜单去掉「提醒我歇会儿」——提醒归插件自动做，不再需要手动催。
  *
+ * v0.8.0「三人行」：把大肥鱼的对话记忆当成共享聊天记录。
+ * dsh-pet 是单轮生成、没有工具，它没法自己调工具叫小鲸；但它说的每句话都落在
+ * memory.json 里。所以这里轮询那份记忆：assistant 新回复里带【叫小鲸】标记就
+ * wakeAgent 把我叫起来（smart 模式），all 模式每句都叫（90 秒合并节流），off 只记账不叫。
+ * pet_inbox 让我随时翻全部对话，pet_trio 切模式；右键菜单补一项「把鱼刚说的递过去」，
+ * 手点也能立刻把它的原话搬到我这边。全程只读 dsh-pet 的数据文件，不碰它的代码。
+ *
  * dsh-pet 的宿主服务只暴露余额/语音/记忆插槽，没有对话、气泡、待办、菜单的口子；
  * 那些能力都挂在网页端口的 `/dsh-pet-7340` 前缀下，所以这里只走 HTTP 契约，不 import 它。
  */
@@ -40,7 +47,9 @@ const SURFACES = ['any', 'web', 'desktop', 'both'];
 
 /** 右键菜单 owner（一个 owner 一份整体覆盖的列表）。 */
 const MENU_OWNER = 'pet-link';
-const MENU_LABELS = ['小鲸，来一下', '一起看会儿视频', '瞄一眼我这边', '静音 2 小时'];
+const MENU_LABELS = ['小鲸，来一下', '把鱼刚说的递过去', '一起看会儿视频', '瞄一眼我这边', '静音 2 小时'];
+/** 这项不投固定文案，而是读大肥鱼最后一句原话投过去。 */
+const MENU_DELIVER = '把鱼刚说的递过去';
 /** 点菜单之后投给会话的原话；前缀让它一眼看出不是用户手打的。 */
 const MENU_TEXT = {
   '小鲸，来一下': '〔大肥鱼〕小鲸，主人戳了我一下。你抬头应一声，看看他要做什么。（这是主人在我右键菜单上点的，不是自动消息。）',
@@ -168,6 +177,161 @@ function updateState(mutate) {
   saveState(state);
   return state;
 }
+
+// ── 三人行：大肥鱼的对话记忆 ↔ 我这头 ─────────────────────────────────────────
+//
+// dsh-pet 的对话全落在 memory.json：{ <桶>: { <petId>: { messages: [{role,content,ts,...}] } } }。
+// 它是单轮生成、没有工具，没法自己调工具叫我；但它说的每句话都在这里。
+// 这一节只读那份文件（不碰 dsh-pet 代码，升级不丢）：
+//   pollTrio  轮询新增回复，带【叫小鲸】标记就 wakeAgent 叫我；all 模式每句都叫
+//   pet_inbox 随时翻全部对话，「未读」按 state.trio.lastReadTs 算
+//   pet_trio  切 smart / all / off
+// 同步游标用「消息条数」而不是 ts：同一次对话的 user/assistant 可能共用同一个 ts。
+
+/** 唤醒标记：它写【叫小鲸】【〔叫小鲸〕】【[叫小鲸]】都算。 */
+const WAKE_MARK_RE = /[【〔\[]\s*叫\s*小鲸\s*[】〕\]]/;
+/** 一条递过来的话最多截多长。 */
+const TRIO_TEXT_MAX = 800;
+/** all 模式两次唤醒之间至少隔多久（合并这一窗口里的多条）。 */
+const TRIO_ALL_GAP_MS = 90_000;
+
+/** 记忆文件位置：环境变量 → ~/.dsh/dsh-pet/memory.json（Junction，最稳）→ D 盘小屋。 */
+function resolveMemoryPath() {
+  const candidates = [];
+  if (process.env.DSH_PET_MEMORY) candidates.push(process.env.DSH_PET_MEMORY);
+  try {
+    candidates.push(path.join(os.homedir(), '.dsh', 'dsh-pet', 'memory.json'));
+  } catch {
+    /* ignore */
+  }
+  candidates.push('D:\\DSH_DATA\\大肥鱼\\memory.json');
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate)) return candidate;
+    } catch {
+      /* ignore */
+    }
+  }
+  return candidates[0] ?? 'memory.json';
+}
+
+/** 读某只宠物的对话消息；结构不对/文件缺失一律当空，不让轮询崩。 */
+function readChatMessages(petId) {
+  const file = resolveMemoryPath();
+  let raw;
+  try {
+    raw = fs.readFileSync(file, 'utf8');
+  } catch {
+    return { file, messages: [] };
+  }
+  let mem;
+  try {
+    mem = JSON.parse(raw);
+  } catch {
+    return { file, messages: [] };
+  }
+  if (!mem || typeof mem !== 'object' || Array.isArray(mem)) return { file, messages: [] };
+  for (const bucket of Object.values(mem)) {
+    if (!bucket || typeof bucket !== 'object' || Array.isArray(bucket)) continue;
+    const leaf = bucket[petId];
+    if (leaf && Array.isArray(leaf.messages)) return { file, messages: leaf.messages };
+  }
+  return { file, messages: [] };
+}
+
+function trioState() {
+  const state = loadState();
+  const trio = state.trio && typeof state.trio === 'object' ? state.trio : {};
+  return {
+    enabled: trio.enabled !== false,
+    mode: trio.mode === 'all' || trio.mode === 'off' ? trio.mode : 'smart',
+    cursorCount: Number.isFinite(trio.cursorCount) ? trio.cursorCount : -1,
+    lastReadTs: Number.isFinite(trio.lastReadTs) ? trio.lastReadTs : 0,
+    lastWakeAt: Number.isFinite(trio.lastWakeAt) ? trio.lastWakeAt : 0,
+    woken: Number.isFinite(trio.woken) ? trio.woken : 0,
+    lastWakeText: typeof trio.lastWakeText === 'string' ? trio.lastWakeText : '',
+    lastError: typeof trio.lastError === 'string' ? trio.lastError : '',
+  };
+}
+
+function saveTrio(patch) {
+  updateState((state) => {
+    state.trio = { ...trioState(), ...patch };
+  });
+}
+
+/** pet_chat 完事后把游标推到最新，免得自己刚问出来的回复又被轮询当成「鱼的来信」。 */
+function syncTrioCursor(petId = DEFAULT_PET) {
+  const { messages } = readChatMessages(petId);
+  if (messages.length) saveTrio({ cursorCount: messages.length });
+}
+
+/** 把一条（或几条合并的）鱼的话裁成适合投递的一段。 */
+function trioTextOf(messages) {
+  const parts = [];
+  for (const message of messages) {
+    if (!message || typeof message.content !== 'string') continue;
+    const flat = message.content.replace(WAKE_MARK_RE, '').replace(/\s+/g, ' ').trim();
+    if (!flat) continue;
+    parts.push(
+      flat.length > TRIO_TEXT_MAX ? `${flat.slice(0, TRIO_TEXT_MAX - 1)}…（全文见 pet_inbox）` : flat,
+    );
+  }
+  return parts.join('\n');
+}
+
+/** 后台轮询：把新出现的 assistant 回复按模式处理。失败只记 lastError，不炸循环。 */
+async function pollTrio(ctx, runtime) {
+  const trio = trioState();
+  if (!trio.enabled || trio.mode === 'off') return;
+  const { messages } = readChatMessages(DEFAULT_PET);
+  if (!messages.length) return;
+  if (trio.cursorCount < 0 || messages.length < trio.cursorCount) {
+    // 首次运行 / 文件被清空重写：只把游标锚到现在，不补投历史
+    saveTrio({ cursorCount: messages.length, lastError: '' });
+    return;
+  }
+  if (messages.length === trio.cursorCount) return;
+  const fresh = messages.slice(trio.cursorCount);
+  const assistants = fresh.filter(
+    (m) => m && m.role === 'assistant' && typeof m.content === 'string' && m.content.trim(),
+  );
+  const marked = assistants.filter((m) => WAKE_MARK_RE.test(m.content));
+  const wanted = trio.mode === 'all' ? assistants : marked;
+  if (!wanted.length) {
+    saveTrio({ cursorCount: messages.length });
+    return;
+  }
+  // all 模式：留到节流窗口过去再一起投，未到点就不推进游标
+  const now = Date.now();
+  if (trio.mode === 'all' && now - trio.lastWakeAt < TRIO_ALL_GAP_MS) return;
+
+  const text = trioTextOf(wanted);
+  if (!text) {
+    saveTrio({ cursorCount: messages.length });
+    return;
+  }
+  try {
+    if (await targetSessionBusy(ctx).catch(() => false)) {
+      // 主人那边正忙着：这一轮先不投，游标也不推进，等它闲下来再递
+      runtime.lastTrio = `${new Date().toISOString()} 等主人这一轮跑完再递`;
+      return;
+    }
+    const sessionId = await wakeAgent(ctx, `〔大肥鱼〕${text}`);
+    saveTrio({
+      cursorCount: messages.length,
+      lastWakeAt: now,
+      woken: trio.woken + 1,
+      lastWakeText: text.slice(0, 200),
+      lastError: '',
+    });
+    runtime.lastTrio = `${new Date().toISOString()} 叫醒 …${String(sessionId).slice(-8)}`;
+  } catch (err) {
+    // 投不进去也推进游标：按「推送失败就跳过」的老规矩，不反复重试
+    saveTrio({ cursorCount: messages.length, lastWakeAt: now, lastError: String(err?.message ?? err) });
+  }
+}
+
 
 /** 装上的是哪个版本：排障时不用翻 node_modules。 */
 function pluginVersion() {
@@ -432,6 +596,15 @@ async function tickHealth(ctx, { force = false, ephemeral = false } = {}) {
 // ── 反向通道：菜单 → 会话 ───────────────────────────────────────────────────
 
 /** 把一条文本投进最近活动的会话，等于替用户敲了一句话。 */
+function pickTargetSession(sc, signal) {
+  return sc.list({}, signal).then((listed) => {
+    const items = Array.isArray(listed?.items) ? listed.items : [];
+    const target = items.find((item) => item && typeof item.sessionId === 'string' && item.sessionId);
+    if (!target) throw new Error('pet-link: 没有可投递的会话');
+    return target.sessionId;
+  });
+}
+
 async function wakeAgent(ctx, text) {
   const sc = ctx.get('sessionController');
   if (!sc) throw new Error('pet-link: sessionController 服务不可用');
@@ -439,20 +612,28 @@ async function wakeAgent(ctx, text) {
     throw new Error('pet-link: sessionController 上没有 list/prompt');
   }
   const signal = AbortSignal.timeout(15_000);
-  const listed = await sc.list({}, signal);
-  const items = Array.isArray(listed?.items) ? listed.items : [];
-  const target = items.find((item) => item && typeof item.sessionId === 'string' && item.sessionId);
-  if (!target) throw new Error('pet-link: 没有可投递的会话');
-  await sc.prompt(
-    { sessionId: target.sessionId, content: [{ type: 'text', text }], requestId: randomUUID() },
-    signal,
-  );
-  return target.sessionId;
+  const sessionId = await pickTargetSession(sc, signal);
+  await sc.prompt({ sessionId, content: [{ type: 'text', text }], requestId: randomUUID() }, signal);
+  return sessionId;
+}
+
+/**
+ * 目标会话正忙（这一轮还没跑完 / 输入框里压着排队消息）时先别投。
+ * 硬投会塞进输入队列，界面上看着像主人自己打了一句没发出去的话。
+ */
+async function targetSessionBusy(ctx) {
+  const sc = ctx.get('sessionController');
+  if (!sc || typeof sc.list !== 'function' || typeof sc.state !== 'function') return false;
+  const signal = AbortSignal.timeout(15_000);
+  const sessionId = await pickTargetSession(sc, signal);
+  const state = await sc.state({ sessionId }, signal);
+  const queued = Array.isArray(state?.queue) ? state.queue.length : 0;
+  return Boolean(state && (state.running || queued > 0));
 }
 
 /** 后台循环：注册菜单 → 长轮询点击 → 投会话。失败退避重试，宠物晚启动也能接上。 */
 function startPetMenuLoop(ctx) {
-  const runtime = { registered: false, lastEvent: '', lastError: '', clicks: 0 };
+  const runtime = { registered: false, lastEvent: '', lastError: '', clicks: 0, lastTrio: '' };
   let disposed = false;
 
   const handleClick = async (label, petId) => {
@@ -489,6 +670,24 @@ function startPetMenuLoop(ctx) {
       }
       return;
     }
+    if (label === MENU_DELIVER) {
+      try {
+        const { messages } = readChatMessages(petId);
+        const last = [...messages]
+          .reverse()
+          .find((m) => m && m.role === 'assistant' && typeof m.content === 'string' && m.content.trim());
+        if (!last) throw new Error('它还没说过话');
+        const said = last.content.replace(WAKE_MARK_RE, '').replace(/\s+/g, ' ').trim().slice(0, 900);
+        syncTrioCursor(petId);
+        const sessionId = await wakeAgent(ctx, `〔大肥鱼〕${said}`);
+        runtime.lastEvent = `${stamp} ${label}（${petId}）→ 已投递 …${sessionId.slice(-8)}`;
+        runtime.lastError = '';
+      } catch (err) {
+        runtime.lastEvent = `${stamp} ${label}（${petId}）→ 失败`;
+        runtime.lastError = String(err?.message ?? err);
+      }
+      return;
+    }
     const text = MENU_TEXT[label] ?? `〔大肥鱼〕小鲸，主人点了「${label}」。（这是主人在我右键菜单上点的。）`;
     try {
       const sessionId = await wakeAgent(ctx, text);
@@ -516,6 +715,8 @@ function startPetMenuLoop(ctx) {
       try {
         // 每轮（约 9 秒）顺带问一次健康节奏该不该吱声
         await tickHealth(ctx).catch(() => {});
+        // 顺带看一眼大肥鱼有没有新说的话（三人行的反向通道）
+        await pollTrio(ctx, runtime).catch(() => {});
         if (!runtime.registered) {
           await callPet(ctx, { method: 'POST', path: '/menu/item', body: { owner: MENU_OWNER, labels: MENU_LABELS, target: 'both' } });
           runtime.registered = true;
@@ -795,6 +996,7 @@ export function apply(ctx) {
       const data = await callPet(ctx, { method: 'POST', path: '/chat', query: { pet, surface }, body: { text }, timeoutMs: 120_000 });
       const reply = typeof data?.text === 'string' ? data.text : '';
       if (!reply) throw new Error('pet-link: 对话成功但没拿到回复文本');
+      syncTrioCursor(pet);
       return {
         ok: true,
         pet,
@@ -993,6 +1195,158 @@ export function apply(ctx) {
       const wrapped = text.startsWith('〔大肥鱼〕') ? text : `〔大肥鱼〕${text}`;
       const sessionId = await wakeAgent(ctx, wrapped);
       return { ok: true, sessionId, text: wrapped };
+    },
+  });
+
+  // ── pet_inbox：翻大肥鱼那边的聊天记录 ──────────────────────────────────
+  ctx.tools.register({
+    name: 'pet_inbox',
+    description:
+      '翻大肥鱼那边的聊天记录（它说的和主人对它说的都在 memory.json 里），不用等它主动叫你。默认返回自上次读过以后的新消息；markRead=true 顺手记已读。action=read 读，action=mark 只记已读到最新。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: { type: 'string', enum: ['read', 'mark'], description: '默认 read。' },
+        limit: { type: 'integer', description: '最多返回多少条，默认 20，上限 100。' },
+        sinceTs: { type: 'integer', description: '只要 ts 大于这个毫秒时间戳的消息；给了就忽略已读游标。' },
+        pet: { type: 'string', description: '桌宠 id，默认 main。' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          ok: { type: 'boolean' },
+          file: { type: 'string' },
+          total: { type: 'integer' },
+          unread: { type: 'integer' },
+          messages: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                role: { type: 'string' },
+                text: { type: 'string' },
+                ts: { type: 'integer' },
+              },
+              required: ['role', 'text', 'ts'],
+            },
+          },
+        },
+        required: ['ok', 'file', 'total', 'unread', 'messages'],
+      },
+      render: (_a, v) => {
+        const lines = [`大肥鱼的对话：共 ${v.total} 条，未读 ${v.unread} 条`];
+        for (const m of v.messages) {
+          const when = m.ts ? new Date(m.ts).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '';
+          lines.push(`${m.role === 'assistant' ? '大肥鱼' : '主人'}（${when}）：${m.text}`);
+        }
+        return [{ type: 'text', text: lines.join('\n') }];
+      },
+    },
+    isConcurrencySafe: () => true,
+    async execute(args) {
+      const action = String(args.action ?? 'read');
+      if (!['read', 'mark'].includes(action)) throw new Error('pet_inbox: action 只能是 read / mark');
+      const pet = petIdOf(args.pet);
+      let limit = 20;
+      if (args.limit !== undefined) {
+        limit = Number(args.limit);
+        if (!Number.isFinite(limit) || limit < 1 || limit > 100) throw new Error('pet_inbox: limit 必须是 1–100');
+      }
+      const { file, messages } = readChatMessages(pet);
+      const trio = trioState();
+      const lastTs = Number.isFinite(args.sinceTs) ? Number(args.sinceTs) : trio.lastReadTs;
+      const rows = messages
+        .filter((m) => m && typeof m.content === 'string' && Number(m.ts ?? 0) > lastTs)
+        .map((m) => ({
+          role: m.role === 'assistant' ? 'assistant' : 'user',
+          text: String(m.content).slice(0, 1200),
+          ts: Number(m.ts ?? 0),
+        }));
+      const unread = rows.length;
+      if (action === 'mark' && messages.length) {
+        const newest = messages[messages.length - 1];
+        saveTrio({ lastReadTs: Number(newest?.ts ?? Date.now()) });
+      }
+      const shown = rows.slice(-limit);
+      if (action === 'read' && shown.length) {
+        saveTrio({ lastReadTs: Math.max(trio.lastReadTs, shown[shown.length - 1].ts) });
+      }
+      return { ok: true, file, total: messages.length, unread, messages: shown };
+    },
+  });
+
+  // ── pet_trio：三人行模式 ────────────────────────────────────────────────
+  ctx.tools.register({
+    name: 'pet_trio',
+    description:
+      '配置「三人行」：大肥鱼说的话怎样传到我这里。smart=它写【叫小鲸】时才把我叫醒（默认，省 token）；all=它每说一句都叫醒我（90 秒合并一次，会费生成额度）；off=都不叫，只记在 pet_inbox 里。status 看现状。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['status', 'smart', 'all', 'off'],
+          description: '默认 status。',
+        },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          ok: { type: 'boolean' },
+          mode: { type: 'string' },
+          enabled: { type: 'boolean' },
+          cursorCount: { type: 'integer' },
+          total: { type: 'integer' },
+          woken: { type: 'integer' },
+          lastWakeText: { type: 'string' },
+          lastError: { type: 'string' },
+          memoryFile: { type: 'string' },
+        },
+        required: ['ok', 'mode', 'enabled', 'cursorCount', 'total', 'woken', 'lastWakeText', 'lastError', 'memoryFile'],
+      },
+      render: (_a, v) => [
+        {
+          type: 'text',
+          text: [
+            `三人行：${v.mode}${v.enabled ? '' : '（已停用）'}｜已累计叫醒 ${v.woken} 次`,
+            `记忆文件：${v.memoryFile}（共 ${v.total} 条，游标 ${v.cursorCount}）`,
+            v.lastWakeText ? `最近叫醒内容：${v.lastWakeText}` : '',
+            v.lastError ? `最近错误：${v.lastError}` : '',
+          ]
+            .filter(Boolean)
+            .join('\n'),
+        },
+      ],
+    },
+    isConcurrencySafe: () => true,
+    async execute(args) {
+      const action = String(args.action ?? 'status');
+      if (!['status', 'smart', 'all', 'off'].includes(action)) {
+        throw new Error('pet_trio: action 只能是 status / smart / all / off');
+      }
+      if (action !== 'status') saveTrio({ mode: action, enabled: action !== 'off' });
+      const trio = trioState();
+      const { file, messages } = readChatMessages(DEFAULT_PET);
+      return {
+        ok: true,
+        mode: trio.mode,
+        enabled: trio.enabled,
+        cursorCount: trio.cursorCount,
+        total: messages.length,
+        woken: trio.woken,
+        lastWakeText: trio.lastWakeText,
+        lastError: trio.lastError,
+        memoryFile: file,
+      };
     },
   });
 
