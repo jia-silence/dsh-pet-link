@@ -593,6 +593,175 @@ async function tickHealth(ctx, { force = false, ephemeral = false } = {}) {
   }
 }
 
+// ── 眼睛：它自己看表，隔一阵瞄一眼主人 ──────────────────────────────────────
+//
+// 分工：看（截图）归宿主侧——它没有腿；说什么归它。节奏一分钟一轮的循环里顺带判断，
+// 但真正探测/截图只在「到点 + 空闲够久 + 前台不是会议」时发生，平时几乎零开销。
+// 问一下再截：probe.py 只读 GetLastInputInfo / 前台窗口，不碰画面。
+
+const EYE_DEFAULT_INTERVAL_MIN = 60;
+const EYE_MIN_INTERVAL_MIN = 15;
+const EYE_MAX_INTERVAL_MIN = 360;
+/** 到点但主人正在动手，隔这么久再判断一次（不然每 9 秒探一回）。 */
+const EYE_RETRY_MS = 5 * 60_000;
+/** 至少这么多秒没动键鼠，才算「闲下来」。 */
+const EYE_IDLE_MIN_SEC = 600;
+/** 会议 / 共享屏幕一律不看：屏幕上可能是别人的脸和别人的文档。全屏游戏反而可以。 */
+const EYE_BLOCK_EXE = /^(zoom|teams|ms-teams|webex|webexmta|meet|skype|wemeet|tencentmeeting|discord)/i;
+const EYE_BLOCK_TITLE = /(Google Meet|Zoom 会议|腾讯会议|Teams 会议|Webex|共享屏幕|屏幕共享|正在共享)/i;
+
+function eyeState() {
+  const raw = loadState().eye;
+  const eye = raw && typeof raw === 'object' ? raw : {};
+  const interval = Number(eye.intervalMinutes);
+  return {
+    enabled: eye.enabled !== false,
+    intervalMinutes: Number.isFinite(interval)
+      ? Math.min(EYE_MAX_INTERVAL_MIN, Math.max(EYE_MIN_INTERVAL_MIN, Math.round(interval)))
+      : EYE_DEFAULT_INTERVAL_MIN,
+    lastEyeAt: Number(eye.lastEyeAt) || 0,
+    lastCheckAt: Number(eye.lastCheckAt) || 0,
+    lastSaid: typeof eye.lastSaid === 'string' ? eye.lastSaid : '',
+    lastSkip: typeof eye.lastSkip === 'string' ? eye.lastSkip : '',
+    lastError: typeof eye.lastError === 'string' ? eye.lastError : '',
+    fired: Number(eye.fired) || 0,
+  };
+}
+
+function saveEye(patch) {
+  const state = updateState((s) => {
+    const cur = s.eye && typeof s.eye === 'object' ? s.eye : {};
+    s.eye = { ...cur, ...patch };
+  });
+  return state.eye;
+}
+
+/** 跑 probe.py 拿 {idleSeconds, foreground:{title,exe,pid}}。 */
+function runProbe(python) {
+  return new Promise((resolve, reject) => {
+    const script = path.join(path.dirname(fileURLToPath(import.meta.url)), 'probe.py');
+    const child = spawn(python, [script], { windowsHide: true });
+    const out = [];
+    let err = '';
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error('pet-link: 环境探测超时'));
+    }, 8_000);
+    child.stdout.on('data', (chunk) => out.push(chunk));
+    child.stderr.on('data', (chunk) => {
+      err += chunk.toString();
+    });
+    child.on('error', (e) => {
+      clearTimeout(timer);
+      reject(e);
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (code !== 0) {
+        reject(new Error(`pet-link: 环境探测失败（${python} exit ${code}）${err.trim().slice(0, 160)}`));
+        return;
+      }
+      try {
+        resolve(JSON.parse(Buffer.concat(out).toString('utf8')));
+      } catch {
+        reject(new Error('pet-link: 环境探测输出不是 JSON'));
+      }
+    });
+  });
+}
+
+async function probeDesktop() {
+  let lastError = null;
+  for (const python of pythonCandidates()) {
+    try {
+      return await runProbe(python);
+    } catch (e) {
+      lastError = e;
+    }
+  }
+  throw lastError ?? new Error('pet-link: 找不到可用的 python');
+}
+
+/** 返回空串=可以看；否则是「这次不看」的理由。 */
+function eyeGate(probe) {
+  const title = String(probe?.foreground?.title ?? '').trim();
+  const exeName = String(probe?.foreground?.exe ?? '').split(/[\\/]/).pop().replace(/\.exe$/i, '');
+  if (!title) return '前台没有窗口（锁屏或刚切换）';
+  if (EYE_BLOCK_EXE.test(exeName) || EYE_BLOCK_TITLE.test(title)) return '前台是会议/共享屏幕';
+  const idle = Number(probe?.idleSeconds);
+  if (!Number.isFinite(idle)) return '拿不到空闲时长';
+  if (idle < EYE_IDLE_MIN_SEC) return `主人刚动过（${Math.max(1, Math.round(idle))} 秒前）`;
+  return '';
+}
+
+/** 到点了才探：先问环境，过了闸门才截图+生成，最多一小时一张。 */
+async function eyeTick(ctx, runtime) {
+  const eye = eyeState();
+  if (!eye.enabled) return false;
+  const now = Date.now();
+  if (now - eye.lastEyeAt < eye.intervalMinutes * 60_000) return false;
+  if (now - eye.lastCheckAt < EYE_RETRY_MS) return false;
+  saveEye({ lastCheckAt: now });
+
+  let probe;
+  try {
+    probe = await probeDesktop();
+  } catch (err) {
+    const message = String(err?.message ?? err);
+    saveEye({ lastError: message });
+    if (runtime) runtime.lastEye = `环境探测失败：${message.slice(0, 60)}`;
+    return false;
+  }
+
+  const blocked = eyeGate(probe);
+  if (blocked) {
+    saveEye({ lastSkip: blocked, lastError: '' });
+    if (runtime) runtime.lastEye = `到点了，但${blocked}，先不看`;
+    return false;
+  }
+
+  const title = String(probe.foreground.title).replace(/\s+/g, ' ').trim().slice(0, 50);
+  const idleMin = Math.round((Number(probe.idleSeconds) || 0) / 60);
+  try {
+    const { said, imageBytes } = await lookAndTalk(
+      ctx,
+      DEFAULT_PET,
+      `主人正在用「${title}」，${idleMin} 分钟没动键鼠。这是在没人追问的情况下你自己看一眼，简短一两句就够。`,
+    );
+    saveEye({
+      lastEyeAt: Date.now(),
+      lastSaid: said,
+      lastSkip: '',
+      lastError: '',
+      fired: eyeState().fired + 1,
+    });
+    if (runtime) runtime.lastEye = `瞄了一眼「${title}」（${Math.round(imageBytes / 1024)}KB）→ ${said.slice(0, 40)}`;
+    return true;
+  } catch (err) {
+    const message = String(err?.message ?? err);
+    // 失败也把 lastEyeAt 推到现在：按「推不了就不推」不重试
+    saveEye({ lastEyeAt: Date.now(), lastError: message });
+    if (runtime) runtime.lastEye = `瞄一眼失败：${message.slice(0, 60)}`;
+    return false;
+  }
+}
+
+/** 主人点名要看：跳过时间与空闲闸门，但仍避开会议。 */
+async function eyeLookNow(ctx, hint = '', petId = DEFAULT_PET) {
+  const probe = await probeDesktop().catch(() => null);
+  const title = probe ? String(probe.foreground.title).replace(/\s+/g, ' ').trim().slice(0, 50) : '';
+  if (probe) {
+    const blocked = eyeGate(probe);
+    if (blocked && EYE_BLOCK_EXE.test(String(probe.foreground.exe ?? '').split(/[\\/]/).pop().replace(/\.exe$/i, ''))) {
+      throw new Error(`pet-link: ${blocked}，这次不截屏`);
+    }
+  }
+  const extra = [title ? `主人正在用「${title}」` : '', hint].filter(Boolean).join('，');
+  const { said, imageBytes } = await lookAndTalk(ctx, petId, extra);
+  saveEye({ lastEyeAt: Date.now(), lastSaid: said, lastSkip: '', lastError: '', fired: eyeState().fired + 1 });
+  return { said, imageBytes };
+}
+
 // ── 反向通道：菜单 → 会话 ───────────────────────────────────────────────────
 
 /** 把一条文本投进最近活动的会话，等于替用户敲了一句话。 */
@@ -633,7 +802,7 @@ async function targetSessionBusy(ctx) {
 
 /** 后台循环：注册菜单 → 长轮询点击 → 投会话。失败退避重试，宠物晚启动也能接上。 */
 function startPetMenuLoop(ctx) {
-  const runtime = { registered: false, lastEvent: '', lastError: '', clicks: 0, lastTrio: '' };
+  const runtime = { registered: false, lastEvent: '', lastError: '', clicks: 0, lastTrio: '', lastEye: '' };
   let disposed = false;
 
   const handleClick = async (label, petId) => {
@@ -717,6 +886,8 @@ function startPetMenuLoop(ctx) {
         await tickHealth(ctx).catch(() => {});
         // 顺带看一眼大肥鱼有没有新说的话（三人行的反向通道）
         await pollTrio(ctx, runtime).catch(() => {});
+        // 眼睛：到点、空闲、非会议才瞄一眼（多数轮次在这里一行就返回）
+        await eyeTick(ctx, runtime).catch(() => {});
         if (!runtime.registered) {
           await callPet(ctx, { method: 'POST', path: '/menu/item', body: { owner: MENU_OWNER, labels: MENU_LABELS, target: 'both' } });
           runtime.registered = true;
@@ -1419,6 +1590,105 @@ export function apply(ctx) {
         segmentText: segmentLabel(Date.now()),
         gridText: GRID_TEXT,
         mutedUntilText: health.mutedUntil > Date.now() ? fmt(health.mutedUntil) : '',
+        said,
+      };
+    },
+  });
+
+  // ── pet_eye：它自己的眼睛 ───────────────────────────────────────────────
+  ctx.tools.register({
+    name: 'pet_eye',
+    description:
+      '管大肥鱼自己的「眼睛」：宿主后台按间隔（默认 60 分钟）替它瞄一眼屏幕——只在主人十来分钟没动键鼠、且前台不是会议/共享屏幕时才截图（全屏游戏可以看），看完由它自己用一两句话说，不推进会话。action=status 看状态与上次结果；now/test 立刻看一次（跳过时间与空闲闸门，仍避开会议）；on/off 开关；interval 改间隔（要给 minutes，15–360）。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['status', 'now', 'test', 'on', 'off', 'interval'],
+          description: '默认 status。',
+        },
+        minutes: { type: 'integer', minimum: 15, maximum: 360, description: '仅 interval 用：间隔分钟数。' },
+        hint: { type: 'string', description: '仅 now/test 用：要它重点看什么（不超过 120 字）。' },
+        pet: { type: 'string', description: '桌宠 id，默认 main。' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          ok: { type: 'boolean' },
+          enabled: { type: 'boolean' },
+          intervalMinutes: { type: 'integer' },
+          nextAtText: { type: 'string' },
+          fired: { type: 'integer' },
+          lastSaid: { type: 'string' },
+          lastSkip: { type: 'string' },
+          lastError: { type: 'string' },
+          said: { type: 'string' },
+        },
+        required: [
+          'ok',
+          'enabled',
+          'intervalMinutes',
+          'nextAtText',
+          'fired',
+          'lastSaid',
+          'lastSkip',
+          'lastError',
+          'said',
+        ],
+      },
+      render: textRenderer((v) =>
+        [
+          `眼睛：${v.enabled ? '开' : '关'}｜每 ${v.intervalMinutes} 分钟｜下一次 ${v.nextAtText}｜累计 ${v.fired} 次`,
+          v.lastSaid ? `上次看到：「${v.lastSaid}」` : '',
+          v.lastSkip ? `上次跳过：${v.lastSkip}` : '',
+          v.lastError ? `上次错误：${v.lastError}` : '',
+          v.said ? `刚看：${v.said}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n'),
+      ),
+    },
+    isConcurrencySafe: () => false,
+    async execute(args) {
+      const action = String(args.action ?? 'status');
+      const fmt = (ms) =>
+        ms
+          ? new Date(ms).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
+          : '';
+      let said = '';
+      if (action === 'on') {
+        saveEye({ enabled: true, lastCheckAt: 0 });
+      } else if (action === 'off') {
+        saveEye({ enabled: false });
+      } else if (action === 'interval') {
+        const minutes = Number(args.minutes);
+        if (!Number.isFinite(minutes)) throw new Error('pet_eye: 改间隔要给 minutes（15–360）');
+        saveEye({
+          intervalMinutes: Math.min(EYE_MAX_INTERVAL_MIN, Math.max(EYE_MIN_INTERVAL_MIN, Math.round(minutes))),
+          lastCheckAt: 0,
+        });
+      } else if (action === 'now' || action === 'test') {
+        const hint = String(args.hint ?? '').slice(0, 120);
+        const { said: own } = await eyeLookNow(ctx, hint, petIdOf(args.pet));
+        said = own;
+        if (!said) throw new Error('pet_eye: 看了，但它没说话');
+      }
+      const eye = eyeState();
+      const nextAt = eye.enabled ? Math.max(eye.lastEyeAt, eye.lastCheckAt) + eye.intervalMinutes * 60_000 : 0;
+      return {
+        ok: true,
+        enabled: eye.enabled,
+        intervalMinutes: eye.intervalMinutes,
+        nextAtText: nextAt ? fmt(nextAt) : '（关着）',
+        fired: eye.fired,
+        lastSaid: eye.lastSaid,
+        lastSkip: eye.lastSkip,
+        lastError: eye.lastError,
         said,
       };
     },
