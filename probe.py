@@ -35,6 +35,39 @@ class LASTINPUTINFO(ctypes.Structure):
     _fields_ = [('cbSize', wintypes.UINT), ('dwTime', wintypes.DWORD)]
 
 
+class RECT(ctypes.Structure):
+    _fields_ = [
+        ('left', ctypes.c_long),
+        ('top', ctypes.c_long),
+        ('right', ctypes.c_long),
+        ('bottom', ctypes.c_long),
+    ]
+
+
+user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
+user32.GetWindowRect.restype = wintypes.BOOL
+user32.IsZoomed.argtypes = [wintypes.HWND]
+user32.IsZoomed.restype = wintypes.BOOL
+user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+user32.GetSystemMetrics.restype = ctypes.c_int
+
+
+def is_fullscreen(hwnd):
+    """整块屏幕被占满、而且不是「最大化」的窗口——游戏和无边框视频都算。"""
+    rect = RECT()
+    if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        return False
+    screen_w = user32.GetSystemMetrics(0)
+    screen_h = user32.GetSystemMetrics(1)
+    covers = (
+        rect.left <= 0
+        and rect.top <= 0
+        and rect.right >= screen_w
+        and rect.bottom >= screen_h
+    )
+    return bool(covers and not user32.IsZoomed(hwnd))
+
+
 def idle_seconds():
     info = LASTINPUTINFO()
     info.cbSize = ctypes.sizeof(LASTINPUTINFO)
@@ -48,7 +81,7 @@ def idle_seconds():
 def foreground():
     hwnd = user32.GetForegroundWindow()
     if not hwnd:
-        return {'title': '', 'exe': '', 'pid': 0}
+        return {'title': '', 'exe': '', 'pid': 0, 'fullscreen': False}
     length = user32.GetWindowTextLengthW(hwnd)
     buf = ctypes.create_unicode_buffer(length + 1)
     user32.GetWindowTextW(hwnd, buf, length + 1)
@@ -65,7 +98,7 @@ def foreground():
                 exe = path_buf.value or ''
         finally:
             kernel32.CloseHandle(handle)
-    return {'title': title, 'exe': exe, 'pid': int(pid.value)}
+    return {'title': title, 'exe': exe, 'pid': int(pid.value), 'fullscreen': is_fullscreen(hwnd)}
 
 
 def main():

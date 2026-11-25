@@ -599,16 +599,29 @@ async function tickHealth(ctx, { force = false, ephemeral = false } = {}) {
 // 但真正探测/截图只在「到点 + 空闲够久 + 前台不是会议」时发生，平时几乎零开销。
 // 问一下再截：probe.py 只读 GetLastInputInfo / 前台窗口，不碰画面。
 
-const EYE_DEFAULT_INTERVAL_MIN = 60;
+const EYE_DEFAULT_INTERVAL_MIN = 30;
 const EYE_MIN_INTERVAL_MIN = 15;
 const EYE_MAX_INTERVAL_MIN = 360;
-/** 到点但主人正在动手，隔这么久再判断一次（不然每 9 秒探一回）。 */
+/** 到点但主人正在动手 / 在开会，隔这么久再判断一次（不然每 9 秒探一回）。 */
 const EYE_RETRY_MS = 5 * 60_000;
 /** 至少这么多秒没动键鼠，才算「闲下来」。 */
 const EYE_IDLE_MIN_SEC = 600;
-/** 会议 / 共享屏幕一律不看：屏幕上可能是别人的脸和别人的文档。全屏游戏反而可以。 */
-const EYE_BLOCK_EXE = /^(zoom|teams|ms-teams|webex|webexmta|meet|skype|wemeet|tencentmeeting|discord)/i;
-const EYE_BLOCK_TITLE = /(Google Meet|Zoom 会议|腾讯会议|Teams 会议|Webex|共享屏幕|屏幕共享|正在共享)/i;
+/** 学习/工作时降到一半频率：间隔翻倍。 */
+const EYE_STUDY_FACTOR = 2;
+/** 同一状态十分钟内只说一回（第四条规矩）。 */
+const EYE_MIN_GAP_MS = 10 * 60_000;
+/** 会议 / 网课 / 共享屏幕一律不看也不说话：屏幕上可能是别人的脸和别人的文档。 */
+const EYE_MEETING_EXE =
+  /^(zoom|teams|ms-teams|webex|webexmta|meet|skype|wemeet|wemeetapp|tencentmeeting|discord|classin|dingtalk)/i;
+const EYE_MEETING_TITLE =
+  /(Google Meet|Zoom 会议|Zoom Meeting|腾讯会议|Teams 会议|Webex|ClassIn|雨课堂|钉钉|正在共享|共享屏幕|屏幕共享)/i;
+/** 学习 / 工作：写东西、看文献、写代码 —— 说话降到低频。 */
+const EYE_STUDY_EXE =
+  /^(code|code-insiders|cursor|winword|excel|powerpnt|acrord32|acrobat|sumatrapdf|notepad|notepad\+\+|obsidian|typora|sublime_text|pycharm64|idea64|webstorm64|goland64|clion64|matlab|rstudio|zotero|mstsc|onedrive|onenote)/i;
+const EYE_STUDY_TITLE =
+  /(Google Docs|Google Sheets|Google Slides|Overleaf|LaTeX|\.tex\b|PDF|Coursera|Canvas|D2L|Brightspace|笔记|作业|论文|讲义|习题)/i;
+/** 看视频 / 打游戏：正常频率，随便说。 */
+const EYE_PLAY_TITLE = /(YouTube|哔哩哔哩|bilibili|Netflix|腾讯视频|爱奇艺|Twitch|Steam|Minecraft|英雄联盟|League of Legends)/i;
 
 function eyeState() {
   const raw = loadState().eye;
@@ -624,6 +637,8 @@ function eyeState() {
     lastSaid: typeof eye.lastSaid === 'string' ? eye.lastSaid : '',
     lastSkip: typeof eye.lastSkip === 'string' ? eye.lastSkip : '',
     lastError: typeof eye.lastError === 'string' ? eye.lastError : '',
+    lastState: typeof eye.lastState === 'string' ? eye.lastState : '',
+    mutedUntil: Number(eye.mutedUntil) || 0,
     fired: Number(eye.fired) || 0,
   };
 }
@@ -682,25 +697,40 @@ async function probeDesktop() {
   throw lastError ?? new Error('pet-link: 找不到可用的 python');
 }
 
-/** 返回空串=可以看；否则是「这次不看」的理由。 */
-function eyeGate(probe) {
+/** 前台属于哪一类：meeting（开会/网课）/ study（学习工作）/ play（游戏视频）/ other / none。 */
+function classifyDesktop(probe) {
   const title = String(probe?.foreground?.title ?? '').trim();
   const exeName = String(probe?.foreground?.exe ?? '').split(/[\\/]/).pop().replace(/\.exe$/i, '');
-  if (!title) return '前台没有窗口（锁屏或刚切换）';
-  if (EYE_BLOCK_EXE.test(exeName) || EYE_BLOCK_TITLE.test(title)) return '前台是会议/共享屏幕';
-  const idle = Number(probe?.idleSeconds);
-  if (!Number.isFinite(idle)) return '拿不到空闲时长';
-  if (idle < EYE_IDLE_MIN_SEC) return `主人刚动过（${Math.max(1, Math.round(idle))} 秒前）`;
-  return '';
+  if (!title) return { state: 'none', reason: '前台没有窗口（锁屏或刚切换）' };
+  if (EYE_MEETING_EXE.test(exeName) || EYE_MEETING_TITLE.test(title)) {
+    return { state: 'meeting', reason: '主人在开会/上网课' };
+  }
+  if (EYE_PLAY_TITLE.test(title) || probe?.foreground?.fullscreen) return { state: 'play', reason: '' };
+  if (EYE_STUDY_EXE.test(exeName) || EYE_STUDY_TITLE.test(title)) return { state: 'study', reason: '' };
+  return { state: 'other', reason: '' };
 }
 
-/** 到点了才探：先问环境，过了闸门才截图+生成，最多一小时一张。 */
+/** 这一类的节奏：学习/工作时间隔翻倍，其余按默认。 */
+function eyeIntervalMs(eye, state) {
+  return eye.intervalMinutes * (state === 'study' ? EYE_STUDY_FACTOR : 1) * 60_000;
+}
+
+const EYE_STATE_TEXT = {
+  study: '主人在学习/干活',
+  play: '主人在打游戏或看视频',
+  other: '主人在用电脑',
+};
+
+/** 到点了才探：先问环境，过了闸门才截图+生成。平时几乎零开销。 */
 async function eyeTick(ctx, runtime) {
   const eye = eyeState();
   if (!eye.enabled) return false;
   const now = Date.now();
-  if (now - eye.lastEyeAt < eye.intervalMinutes * 60_000) return false;
+  if (eye.mutedUntil > now) return false;
   if (now - eye.lastCheckAt < EYE_RETRY_MS) return false;
+  // 先用最短的节奏挡一道，省掉绝大多数探测
+  if (now - eye.lastEyeAt < eye.intervalMinutes * 60_000) return false;
+  if (now - eye.lastEyeAt < EYE_MIN_GAP_MS) return false;
   saveEye({ lastCheckAt: now });
 
   let probe;
@@ -713,26 +743,46 @@ async function eyeTick(ctx, runtime) {
     return false;
   }
 
-  const blocked = eyeGate(probe);
-  if (blocked) {
-    saveEye({ lastSkip: blocked, lastError: '' });
-    if (runtime) runtime.lastEye = `到点了，但${blocked}，先不看`;
+  const kind = classifyDesktop(probe);
+  if (kind.state === 'meeting' || kind.state === 'none') {
+    saveEye({ lastSkip: kind.reason, lastError: '', lastState: kind.state });
+    if (runtime) runtime.lastEye = `到点了，但${kind.reason}，先不看`;
+    return false;
+  }
+  // 学习/工作要等更久：间隔翻倍
+  if (now - eye.lastEyeAt < eyeIntervalMs(eye, kind.state)) {
+    saveEye({ lastSkip: '', lastState: kind.state });
+    if (runtime) runtime.lastEye = `${EYE_STATE_TEXT[kind.state]}，这一轮按低频跳过`;
+    return false;
+  }
+  const idle = Number(probe?.idleSeconds);
+  if (!Number.isFinite(idle)) {
+    saveEye({ lastSkip: '拿不到空闲时长' });
+    if (runtime) runtime.lastEye = '拿不到空闲时长，先不看';
+    return false;
+  }
+  if (idle < EYE_IDLE_MIN_SEC) {
+    const why = `主人刚动过（${Math.max(1, Math.round(idle))} 秒前）`;
+    saveEye({ lastSkip: why, lastState: kind.state });
+    if (runtime) runtime.lastEye = `到点了，但${why}，先不看`;
     return false;
   }
 
   const title = String(probe.foreground.title).replace(/\s+/g, ' ').trim().slice(0, 50);
-  const idleMin = Math.round((Number(probe.idleSeconds) || 0) / 60);
+  const idleMin = Math.round(idle / 60);
+  const where = EYE_STATE_TEXT[kind.state] ?? '主人在用电脑';
   try {
     const { said, imageBytes } = await lookAndTalk(
       ctx,
       DEFAULT_PET,
-      `主人正在用「${title}」，${idleMin} 分钟没动键鼠。这是在没人追问的情况下你自己看一眼，简短一两句就够。`,
+      `${where}（前台窗口「${title}」，${idleMin} 分钟没动键鼠）。这是没人追问时你自己看一眼，简短一两句就行。`,
     );
     saveEye({
       lastEyeAt: Date.now(),
       lastSaid: said,
       lastSkip: '',
       lastError: '',
+      lastState: kind.state,
       fired: eyeState().fired + 1,
     });
     if (runtime) runtime.lastEye = `瞄了一眼「${title}」（${Math.round(imageBytes / 1024)}KB）→ ${said.slice(0, 40)}`;
@@ -746,15 +796,13 @@ async function eyeTick(ctx, runtime) {
   }
 }
 
-/** 主人点名要看：跳过时间与空闲闸门，但仍避开会议。 */
+/** 主人点名要看：跳过时间与空闲闸门，但仍避开会议/网课。 */
 async function eyeLookNow(ctx, hint = '', petId = DEFAULT_PET) {
   const probe = await probeDesktop().catch(() => null);
   const title = probe ? String(probe.foreground.title).replace(/\s+/g, ' ').trim().slice(0, 50) : '';
   if (probe) {
-    const blocked = eyeGate(probe);
-    if (blocked && EYE_BLOCK_EXE.test(String(probe.foreground.exe ?? '').split(/[\\/]/).pop().replace(/\.exe$/i, ''))) {
-      throw new Error(`pet-link: ${blocked}，这次不截屏`);
-    }
+    const kind = classifyDesktop(probe);
+    if (kind.state === 'meeting') throw new Error(`pet-link: ${kind.reason}，这次不截屏`);
   }
   const extra = [title ? `主人正在用「${title}」` : '', hint].filter(Boolean).join('，');
   const { said, imageBytes } = await lookAndTalk(ctx, petId, extra);
@@ -819,7 +867,9 @@ function startPetMenuLoop(ctx) {
         } else {
           const until = Date.now() + 2 * 3600_000;
           saveHealth({ mutedUntil: until, nextAt: nextSlot(until) });
-          note = `健康提醒静音 2 小时（到 ${new Date(until).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}）`;
+          // 「静音 2 小时」连眼睛一起停：不能嘴上安静、背地里还在截屏
+          saveEye({ mutedUntil: until });
+          note = `静音 2 小时：提醒和眼睛都停（到 ${new Date(until).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}）`;
         }
         runtime.lastEvent = `${stamp} ${label}（${petId}）→ ${note}`;
         runtime.lastError = '';
@@ -1599,7 +1649,7 @@ export function apply(ctx) {
   ctx.tools.register({
     name: 'pet_eye',
     description:
-      '管大肥鱼自己的「眼睛」：宿主后台按间隔（默认 60 分钟）替它瞄一眼屏幕——只在主人十来分钟没动键鼠、且前台不是会议/共享屏幕时才截图（全屏游戏可以看），看完由它自己用一两句话说，不推进会话。action=status 看状态与上次结果；now/test 立刻看一次（跳过时间与空闲闸门，仍避开会议）；on/off 开关；interval 改间隔（要给 minutes，15–360）。',
+      '管大肥鱼自己的「眼睛」：宿主后台按间隔（默认 30 分钟）替它瞄一眼屏幕——主人在开会/上网课时一律不看也不说，学习/工作时隔翻倍（低频），打游戏看视频按正常节奏；只有主人十来分钟没动键鼠才真截图，看完由它自己随意说一两句，不推进会话。右键菜单的「静音 2 小时」会连它一起停。action=status 看状态与上次结果；now/test 立刻看一次（跳过时间与空闲闸门，仍避开会议）；on/off 开关（on 解除静音）；interval 改间隔（要给 minutes，15–360）。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -1627,6 +1677,8 @@ export function apply(ctx) {
           lastSaid: { type: 'string' },
           lastSkip: { type: 'string' },
           lastError: { type: 'string' },
+          lastState: { type: 'string' },
+          mutedUntilText: { type: 'string' },
           said: { type: 'string' },
         },
         required: [
@@ -1638,12 +1690,15 @@ export function apply(ctx) {
           'lastSaid',
           'lastSkip',
           'lastError',
+          'lastState',
+          'mutedUntilText',
           'said',
         ],
       },
       render: textRenderer((v) =>
         [
-          `眼睛：${v.enabled ? '开' : '关'}｜每 ${v.intervalMinutes} 分钟｜下一次 ${v.nextAtText}｜累计 ${v.fired} 次`,
+          `眼睛：${v.enabled ? '开' : '关'}｜每 ${v.intervalMinutes} 分钟（学习/工作时翻倍）｜下一次 ${v.nextAtText}｜累计 ${v.fired} 次`,
+          v.mutedUntilText ? `静音到 ${v.mutedUntilText}` : '',
           v.lastSaid ? `上次看到：「${v.lastSaid}」` : '',
           v.lastSkip ? `上次跳过：${v.lastSkip}` : '',
           v.lastError ? `上次错误：${v.lastError}` : '',
@@ -1662,7 +1717,7 @@ export function apply(ctx) {
           : '';
       let said = '';
       if (action === 'on') {
-        saveEye({ enabled: true, lastCheckAt: 0 });
+        saveEye({ enabled: true, lastCheckAt: 0, mutedUntil: 0 });
       } else if (action === 'off') {
         saveEye({ enabled: false });
       } else if (action === 'interval') {
@@ -1679,16 +1734,19 @@ export function apply(ctx) {
         if (!said) throw new Error('pet_eye: 看了，但它没说话');
       }
       const eye = eyeState();
-      const nextAt = eye.enabled ? Math.max(eye.lastEyeAt, eye.lastCheckAt) + eye.intervalMinutes * 60_000 : 0;
+      const muted = eye.mutedUntil > Date.now();
+      const nextAt = eye.enabled && !muted ? Math.max(eye.lastEyeAt, eye.lastCheckAt) + eyeIntervalMs(eye, eye.lastState) : 0;
       return {
         ok: true,
         enabled: eye.enabled,
         intervalMinutes: eye.intervalMinutes,
-        nextAtText: nextAt ? fmt(nextAt) : '（关着）',
+        nextAtText: nextAt ? fmt(nextAt) : muted ? '（静音中）' : '（关着）',
         fired: eye.fired,
         lastSaid: eye.lastSaid,
         lastSkip: eye.lastSkip,
         lastError: eye.lastError,
+        lastState: eye.lastState,
+        mutedUntilText: muted ? fmt(eye.mutedUntil) : '',
         said,
       };
     },
