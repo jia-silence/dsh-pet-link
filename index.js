@@ -596,16 +596,14 @@ async function tickHealth(ctx, { force = false, ephemeral = false } = {}) {
 // ── 眼睛：它自己看表，隔一阵瞄一眼主人 ──────────────────────────────────────
 //
 // 分工：看（截图）归宿主侧——它没有腿；说什么归它。节奏一分钟一轮的循环里顺带判断，
-// 但真正探测/截图只在「到点 + 空闲够久 + 前台不是会议」时发生，平时几乎零开销。
+// 但真正探测/截图只在「到点 + 前台不是会议/视频」时发生，平时几乎零开销。
 // 问一下再截：probe.py 只读 GetLastInputInfo / 前台窗口，不碰画面。
 
-const EYE_DEFAULT_INTERVAL_MIN = 30;
-const EYE_MIN_INTERVAL_MIN = 15;
-const EYE_MAX_INTERVAL_MIN = 360;
+const EYE_DEFAULT_INTERVAL_MIN = 15;
+const EYE_MIN_INTERVAL_MIN = 10;
+const EYE_MAX_INTERVAL_MIN = 30;
 /** 到点但主人正在动手 / 在开会，隔这么久再判断一次（不然每 9 秒探一回）。 */
 const EYE_RETRY_MS = 5 * 60_000;
-/** 至少这么多秒没动键鼠，才算「闲下来」。 */
-const EYE_IDLE_MIN_SEC = 600;
 /** 学习/工作时降到一半频率：间隔翻倍。 */
 const EYE_STUDY_FACTOR = 2;
 /** 同一状态十分钟内只说一回（第四条规矩）。 */
@@ -620,8 +618,11 @@ const EYE_STUDY_EXE =
   /^(code|code-insiders|cursor|winword|excel|powerpnt|acrord32|acrobat|sumatrapdf|notepad|notepad\+\+|obsidian|typora|sublime_text|pycharm64|idea64|webstorm64|goland64|clion64|matlab|rstudio|zotero|mstsc|onedrive|onenote)/i;
 const EYE_STUDY_TITLE =
   /(Google Docs|Google Sheets|Google Slides|Overleaf|LaTeX|\.tex\b|PDF|Coursera|Canvas|D2L|Brightspace|笔记|作业|论文|讲义|习题)/i;
-/** 看视频 / 打游戏：正常频率，随便说。 */
-const EYE_PLAY_TITLE = /(YouTube|哔哩哔哩|bilibili|Netflix|腾讯视频|爱奇艺|Twitch|Steam|Minecraft|英雄联盟|League of Legends)/i;
+/** 看视频：算「别打扰」，不看不吭声（主人 2026-11-25 的新规矩）。 */
+const EYE_VIDEO_TITLE =
+  /(YouTube|哔哩哔哩|bilibili|Netflix|腾讯视频|爱奇艺|优酷|芒果TV|Twitch|Prime Video|Disney\+|VLC|PotPlayer|MPC-HC|播放器|正在播放)/i;
+/** 打游戏：正常频率，随便说。 */
+const EYE_PLAY_TITLE = /(Steam|Minecraft|英雄联盟|League of Legends|原神|Genshin|CS2|Counter-Strike|VALORANT)/i;
 
 function eyeState() {
   const raw = loadState().eye;
@@ -705,19 +706,25 @@ function classifyDesktop(probe) {
   if (EYE_MEETING_EXE.test(exeName) || EYE_MEETING_TITLE.test(title)) {
     return { state: 'meeting', reason: '主人在开会/上网课' };
   }
-  if (EYE_PLAY_TITLE.test(title) || probe?.foreground?.fullscreen) return { state: 'play', reason: '' };
+  if (EYE_VIDEO_TITLE.test(title)) return { state: 'video', reason: '主人在看视频' };
+  if (EYE_PLAY_TITLE.test(title)) return { state: 'play', reason: '' };
   if (EYE_STUDY_EXE.test(exeName) || EYE_STUDY_TITLE.test(title)) return { state: 'study', reason: '' };
   return { state: 'other', reason: '' };
 }
 
 /** 这一类的节奏：学习/工作时间隔翻倍，其余按默认。 */
 function eyeIntervalMs(eye, state) {
-  return eye.intervalMinutes * (state === 'study' ? EYE_STUDY_FACTOR : 1) * 60_000;
+  const minutes = Math.min(
+    EYE_MAX_INTERVAL_MIN,
+    eye.intervalMinutes * (state === 'study' ? EYE_STUDY_FACTOR : 1),
+  );
+  return minutes * 60_000;
 }
 
 const EYE_STATE_TEXT = {
   study: '主人在学习/干活',
-  play: '主人在打游戏或看视频',
+  play: '主人在打游戏',
+  video: '主人在看视频',
   other: '主人在用电脑',
 };
 
@@ -744,7 +751,7 @@ async function eyeTick(ctx, runtime) {
   }
 
   const kind = classifyDesktop(probe);
-  if (kind.state === 'meeting' || kind.state === 'none') {
+  if (kind.state === 'meeting' || kind.state === 'video' || kind.state === 'none') {
     saveEye({ lastSkip: kind.reason, lastError: '', lastState: kind.state });
     if (runtime) runtime.lastEye = `到点了，但${kind.reason}，先不看`;
     return false;
@@ -755,27 +762,13 @@ async function eyeTick(ctx, runtime) {
     if (runtime) runtime.lastEye = `${EYE_STATE_TEXT[kind.state]}，这一轮按低频跳过`;
     return false;
   }
-  const idle = Number(probe?.idleSeconds);
-  if (!Number.isFinite(idle)) {
-    saveEye({ lastSkip: '拿不到空闲时长' });
-    if (runtime) runtime.lastEye = '拿不到空闲时长，先不看';
-    return false;
-  }
-  if (idle < EYE_IDLE_MIN_SEC) {
-    const why = `主人刚动过（${Math.max(1, Math.round(idle))} 秒前）`;
-    saveEye({ lastSkip: why, lastState: kind.state });
-    if (runtime) runtime.lastEye = `到点了，但${why}，先不看`;
-    return false;
-  }
-
   const title = String(probe.foreground.title).replace(/\s+/g, ' ').trim().slice(0, 50);
-  const idleMin = Math.round(idle / 60);
   const where = EYE_STATE_TEXT[kind.state] ?? '主人在用电脑';
   try {
     const { said, imageBytes } = await lookAndTalk(
       ctx,
       DEFAULT_PET,
-      `${where}（前台窗口「${title}」，${idleMin} 分钟没动键鼠）。这是没人追问时你自己看一眼，简短一两句就行。`,
+      `${where}（前台窗口「${title}」）。这是没人追问时你自己看一眼，简短一两句就行。`,
     );
     saveEye({
       lastEyeAt: Date.now(),
@@ -796,7 +789,7 @@ async function eyeTick(ctx, runtime) {
   }
 }
 
-/** 主人点名要看：跳过时间与空闲闸门，但仍避开会议/网课。 */
+/** 主人点名要看：跳过时间闸门，但仍避开会议/网课。 */
 async function eyeLookNow(ctx, hint = '', petId = DEFAULT_PET) {
   const probe = await probeDesktop().catch(() => null);
   const title = probe ? String(probe.foreground.title).replace(/\s+/g, ' ').trim().slice(0, 50) : '';
@@ -936,7 +929,7 @@ function startPetMenuLoop(ctx) {
         await tickHealth(ctx).catch(() => {});
         // 顺带看一眼大肥鱼有没有新说的话（三人行的反向通道）
         await pollTrio(ctx, runtime).catch(() => {});
-        // 眼睛：到点、空闲、非会议才瞄一眼（多数轮次在这里一行就返回）
+        // 眼睛：到点、非会议/视频才瞄一眼（多数轮次在这里一行就返回）
         await eyeTick(ctx, runtime).catch(() => {});
         if (!runtime.registered) {
           await callPet(ctx, { method: 'POST', path: '/menu/item', body: { owner: MENU_OWNER, labels: MENU_LABELS, target: 'both' } });
@@ -1649,7 +1642,7 @@ export function apply(ctx) {
   ctx.tools.register({
     name: 'pet_eye',
     description:
-      '管大肥鱼自己的「眼睛」：宿主后台按间隔（默认 30 分钟）替它瞄一眼屏幕——主人在开会/上网课时一律不看也不说，学习/工作时隔翻倍（低频），打游戏看视频按正常节奏；只有主人十来分钟没动键鼠才真截图，看完由它自己随意说一两句，不推进会话。右键菜单的「静音 2 小时」会连它一起停。action=status 看状态与上次结果；now/test 立刻看一次（跳过时间与空闲闸门，仍避开会议）；on/off 开关（on 解除静音）；interval 改间隔（要给 minutes，15–360）。',
+      '管大肥鱼自己的「眼睛」：宿主后台按间隔（默认 15 分钟，可调 10–30）替它瞄一眼屏幕，随时可看，不再等主人停手——只留一个例外：主人在开会/上网课/看视频时不看不吭声；学习/工作间隔翻倍（最多 30 分钟），打游戏按正常节奏；看完由它自己随意说一两句，不推进会话。右键菜单的「静音 2 小时」会连它一起停。action=status 看状态与上次结果；now/test 立刻看一次（跳过时间闸门，仍避开会议）；on/off 开关（on 解除静音）；interval 改间隔（要给 minutes，10–30）。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -1659,7 +1652,7 @@ export function apply(ctx) {
           enum: ['status', 'now', 'test', 'on', 'off', 'interval'],
           description: '默认 status。',
         },
-        minutes: { type: 'integer', minimum: 15, maximum: 360, description: '仅 interval 用：间隔分钟数。' },
+        minutes: { type: 'integer', minimum: 10, maximum: 30, description: '仅 interval 用：间隔分钟数（10–30）。' },
         hint: { type: 'string', description: '仅 now/test 用：要它重点看什么（不超过 120 字）。' },
         pet: { type: 'string', description: '桌宠 id，默认 main。' },
       },
@@ -1697,7 +1690,7 @@ export function apply(ctx) {
       },
       render: textRenderer((v) =>
         [
-          `眼睛：${v.enabled ? '开' : '关'}｜每 ${v.intervalMinutes} 分钟（学习/工作时翻倍）｜下一次 ${v.nextAtText}｜累计 ${v.fired} 次`,
+          `眼睛：${v.enabled ? '开' : '关'}｜每 ${v.intervalMinutes} 分钟（学习/工作翻倍，封顶 30）｜下一次 ${v.nextAtText}｜累计 ${v.fired} 次`,
           v.mutedUntilText ? `静音到 ${v.mutedUntilText}` : '',
           v.lastSaid ? `上次看到：「${v.lastSaid}」` : '',
           v.lastSkip ? `上次跳过：${v.lastSkip}` : '',
@@ -1722,7 +1715,7 @@ export function apply(ctx) {
         saveEye({ enabled: false });
       } else if (action === 'interval') {
         const minutes = Number(args.minutes);
-        if (!Number.isFinite(minutes)) throw new Error('pet_eye: 改间隔要给 minutes（15–360）');
+        if (!Number.isFinite(minutes)) throw new Error('pet_eye: 改间隔要给 minutes（10–30）');
         saveEye({
           intervalMinutes: Math.min(EYE_MAX_INTERVAL_MIN, Math.max(EYE_MIN_INTERVAL_MIN, Math.round(minutes))),
           lastCheckAt: 0,
