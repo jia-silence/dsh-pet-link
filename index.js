@@ -434,7 +434,7 @@ async function captureScreen() {
 async function lookAndTalk(ctx, petId, hint = '') {
   const shot = await captureScreen();
   const extra = hint ? `（重点看：${hint}）` : '';
-  const text = `主人让我瞄一眼屏幕${extra}，我就随口说说画面上有什么、主人在忙什么。别猜太细。`;
+  const text = `主人让我瞄一眼屏幕${extra}，我就随口说说画面上有什么、主人在忙什么。别猜太细。（提醒：屏幕上那个蓝紫色长发、白女仆装、圆眼镜的鲸鱼娘就是我自己。）`;
   const data = await callPet(ctx, {
     method: 'POST',
     path: '/chat',
@@ -805,14 +805,21 @@ async function eyeLookNow(ctx, hint = '', petId = DEFAULT_PET) {
 
 // ── 反向通道：菜单 → 会话 ───────────────────────────────────────────────────
 
-/** 把一条文本投进最近活动的会话，等于替用户敲了一句话。 */
-function pickTargetSession(sc, signal) {
-  return sc.list({}, signal).then((listed) => {
-    const items = Array.isArray(listed?.items) ? listed.items : [];
-    const target = items.find((item) => item && typeof item.sessionId === 'string' && item.sessionId);
-    if (!target) throw new Error('pet-link: 没有可投递的会话');
-    return target.sessionId;
-  });
+/**
+ * 选投递目标：钉了钉子（state.pinSessionId）就只进那个会话；
+ * 没钉、或钉子那个会话已经不在了，才回退「最近活动的会话」。
+ */
+async function pickTargetSession(sc, signal) {
+  const listed = await sc.list({}, signal);
+  const items = Array.isArray(listed?.items) ? listed.items : [];
+  const pinned = String(loadState().pinSessionId || '');
+  if (pinned) {
+    const hit = items.find((item) => item && item.sessionId === pinned);
+    if (hit) return hit.sessionId;
+  }
+  const target = items.find((item) => item && typeof item.sessionId === 'string' && item.sessionId);
+  if (!target) throw new Error('pet-link: 没有可投递的会话');
+  return target.sessionId;
 }
 
 async function wakeAgent(ctx, text) {
@@ -1881,6 +1888,84 @@ export function apply(ctx) {
         lastError: runtime.lastError,
         sessions,
         stateFile: statePath(),
+      };
+    },
+  });
+
+  // ── pet_pin：把大肥鱼的叫醒钉在指定会话 ────────────────────────────────
+  ctx.tools.register({
+    name: 'pet_pin',
+    description:
+      '钉住大肥鱼叫醒/投递的目标会话，避免它把话扔进别的会话。pin=钉住（不给 sessionId 就钉当前最近活动的那个）；clear=取消、回到最近活动会话；status=看钉的是谁。钉住后它右键「叫小鲸」、以及三人行的自动唤醒，都只进那一个会话（该会话不在了会自动回退）。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: { type: 'string', enum: ['status', 'pin', 'clear'], description: '默认 status。' },
+        sessionId: { type: 'string', description: 'pin 时指定会话 id；不传就钉最近活动的会话。' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          ok: { type: 'boolean' },
+          pinned: { type: 'string' },
+          pinnedFound: { type: 'boolean' },
+          sessions: { type: 'array', items: { type: 'string' } },
+        },
+        required: ['ok', 'pinned', 'pinnedFound', 'sessions'],
+      },
+      render: (_a, v) => [
+        {
+          type: 'text',
+          text: [
+            v.pinned
+              ? `钉住会话：${v.pinned}${v.pinnedFound ? '（在列表里）' : '（不在列表，回退最近活动）'}`
+              : '没有钉住：投最近活动的会话',
+            `可选会话：${v.sessions.length ? v.sessions.join('、') : '（无）'}`,
+          ].join('\n'),
+        },
+      ],
+    },
+    isConcurrencySafe: () => true,
+    async execute(args) {
+      const action = String(args.action ?? 'status');
+      if (!['status', 'pin', 'clear'].includes(action)) {
+        throw new Error('pet_pin: action 只能是 status / pin / clear');
+      }
+      const sc = ctx.get('sessionController');
+      let items = [];
+      if (sc && typeof sc.list === 'function') {
+        try {
+          const listed = await sc.list({}, AbortSignal.timeout(8000));
+          items = (Array.isArray(listed?.items) ? listed.items : []).filter((x) => x && x.sessionId);
+        } catch {
+          /* 拿不到列表就只报状态 */
+        }
+      }
+      const sessions = items.map((x) => String(x.sessionId)).slice(0, 10);
+      if (action === 'pin') {
+        const wanted = String(args.sessionId || '').trim() || (items[0] ? String(items[0].sessionId) : '');
+        if (!wanted) throw new Error('pet_pin: 没有可选会话，先让 DSH 里有个会话');
+        if (args.sessionId && !items.some((x) => x.sessionId === wanted)) {
+          throw new Error(`pet_pin: 会话 ${wanted} 不在列表里`);
+        }
+        updateState((s) => {
+          s.pinSessionId = wanted;
+        });
+      } else if (action === 'clear') {
+        updateState((s) => {
+          delete s.pinSessionId;
+        });
+      }
+      const pinned = String(loadState().pinSessionId || '');
+      return {
+        ok: true,
+        pinned,
+        pinnedFound: pinned ? items.some((x) => x.sessionId === pinned) : false,
+        sessions,
       };
     },
   });
