@@ -505,13 +505,13 @@ async function pollTrio(ctx, runtime) {
 /** 碎碎念只写 /state 的气泡节点、不进 memory.json：盯 say 的 counter，
  *  发现新的一句带【叫小鲸】就投给 agent（对话回复那条路仍由 pollTrio 负责）。
  *  对话回复也写同一片 say，所以同一句话 10 分钟内投过就不再投第二次。 */
-async function pollWhisper(ctx, runtime) {
+async function pollWhisper(ctx, runtime, force = false) {
   const trio = trioState();
   if (!trio.enabled || trio.mode === 'off') return;
   const state = loadState();
   const now = Date.now();
   // 碎碎念气泡会被后续对话/提醒覆盖，5 秒查一次，尽量不漏
-  if (now - Number(state.whisperCheckedAt || 0) < 5_000) return;
+  if (!force && now - Number(state.whisperCheckedAt || 0) < 5_000) return;
   let data;
   try {
     data = await callPet(ctx, { method: 'GET', path: '/state', timeoutMs: 8_000 });
@@ -1026,6 +1026,8 @@ async function eyeTick(ctx, runtime) {
     if (runtime) runtime.lastEye = `${EYE_STATE_TEXT[kind.state]}，这一轮按低频跳过`;
     return false;
   }
+  // 眼睛开口前先把气泡里还没收的碎碎念抢记下来，免得被这次的对话顶掉
+  if (runtime) await pollWhisper(ctx, runtime, true).catch(() => {});
   const title = String(probe.foreground.title).replace(/\s+/g, ' ').trim().slice(0, 50);
   const where = EYE_STATE_TEXT[kind.state] ?? '主人在用电脑';
   try {
@@ -1135,6 +1137,8 @@ function startPetMenuLoop(ctx) {
       try {
         let note;
         if (local === 'look') {
+          // 同上：先抢记气泡里的碎碎念，再开口
+          await pollWhisper(ctx, runtime, true).catch(() => {});
           const { said, imageBytes } = await lookAndTalk(ctx, petId);
           note = said ? `瞄了一眼（${Math.round(imageBytes / 1024)}KB）→ ${said.slice(0, 40)}` : '瞄了一眼，它没接上话';
         } else {
