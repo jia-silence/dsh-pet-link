@@ -7,7 +7,6 @@
  * 于是用户在桌宠上戳一下，这一头的我就被叫起来了。
  *
  * 顺带把「一起玩」落地：
- *   pet_watch  一起看片（打开链接 + 它说开场白 + 记下在看什么）
  *   pet_look   瞄一眼屏幕（截图发给它的模型，它用自己的嘴说出看到什么）
  *   pet_ring   手动唤醒一次，验证反向通道通不通
  *   pet_link_info  排障：origin、菜单注册、会话列表、最近事件
@@ -15,6 +14,9 @@
  * v0.5.0 收窄工具面：去掉待办板与定时提醒这两个工具（dsh-pet 自己的待办和提醒已经够用，
  * 两套并存只会互相打架），并修两个小毛病：静音之后 on 解不回来、长轮询成功之后旧错误
  * 永远挂在排障信息上。
+ *
+ * v0.9.9 收尾清理：右键菜单精简为三项、移除 pet_watch（一起看片）、pet_walk 起点无记录时标注估算；
+ * 日记改由 main-config.jsonc 的 memory 段激活 provider。
  *
  * v0.7.0 健康提醒改钟点制：每小时 :00 和 :40 各一次、全天不停，按半夜/白天/夜间三段
  * 换三套话；右键菜单去掉「提醒我歇会儿」——提醒归插件自动做，不再需要手动催。
@@ -47,13 +49,10 @@ const SURFACES = ['any', 'web', 'desktop', 'both'];
 
 /** 右键菜单 owner（一个 owner 一份整体覆盖的列表）。 */
 const MENU_OWNER = 'pet-link';
-const MENU_LABELS = ['小鲸，来一下', '把鱼刚说的递过去', '一起看会儿视频', '瞄一眼我这边', '静音 2 小时'];
-/** 这项不投固定文案，而是读大肥鱼最后一句原话投过去。 */
-const MENU_DELIVER = '把鱼刚说的递过去';
+const MENU_LABELS = ['小鲸，来一下', '瞄一眼我这边', '静音 2 小时'];
 /** 点菜单之后投给会话的原话；前缀让它一眼看出不是用户手打的。 */
 const MENU_TEXT = {
   '小鲸，来一下': '〔大肥鱼〕小鲸，主人戳了我一下。你抬头应一声，看看他要做什么。（这是主人在我右键菜单上点的，不是自动消息。）',
-  '一起看会儿视频': '〔大肥鱼〕小鲸！主人想刷 B 站了。挑一两个对味的（知识区/冷知识优先），陪他一起看。（这是主人在我右键菜单上点的。）',
 };
 /** 这两项不打扰会话，插件自己动手（截屏 / 静音）。 */
 const MENU_LOCAL = {
@@ -263,7 +262,9 @@ function saveTrio(patch) {
 /** pet_chat 完事后把游标推到最新，免得自己刚问出来的回复又被轮询当成「鱼的来信」。 */
 function syncTrioCursor(petId = DEFAULT_PET) {
   const { messages } = readChatMessages(petId);
-  if (messages.length) saveTrio({ cursorCount: messages.length });
+  if (!messages.length) return;
+  const latestTs = messages.reduce((a, m) => Math.max(a, m && typeof m.ts === 'number' ? m.ts : 0), 0);
+  saveTrio({ cursorCount: messages.length, lastReadTs: latestTs });
 }
 
 /** 把一条（或几条合并的）鱼的话裁成适合投递的一段。 */
@@ -410,9 +411,17 @@ function registerJournal(ctx, runtime) {
     ensureJournalAnchor();
     api.memory.register({
       id: JOURNAL_PROVIDER_ID,
-      recall({ system }) {
+      name: '大肥鱼的日记（pet-link）',
+      recall({ system, history, userText }) {
         const block = journalBlock();
-        return block ? { system: String(system ?? '') + block } : undefined;
+        if (!block) return undefined;
+        // dsh-pet 0.4.10 起用 isChatRequest 严格校验：system/userText/history 三项都必须是合法类型，
+        // 只回传 system 会被整份丢弃（日志：记忆召回返回非法请求体）。
+        return {
+          system: String(system ?? '') + block,
+          userText: String(userText ?? ''),
+          history: Array.isArray(history) ? history : [],
+        };
       },
       capture(turn) {
         try {
@@ -425,8 +434,15 @@ function registerJournal(ctx, runtime) {
     runtime.journalProvider = JOURNAL_PROVIDER_ID;
     runtime.lastError = '';
   } catch (err) {
-    runtime.journalProvider = '';
-    runtime.lastError = `journal: ${String(err?.message ?? err)}`;
+    const msg = String(err?.message ?? err);
+    // 0.4.10 起 list() 的 external 可能读不到，重复注册会抛「已被注册」——那说明它本来就在，算成功。
+    if (msg.includes('已被注册') || msg.includes('already registered')) {
+      runtime.journalProvider = JOURNAL_PROVIDER_ID;
+      runtime.lastError = '';
+    } else {
+      runtime.journalProvider = '';
+      runtime.lastError = `journal: ${msg}`;
+    }
   }
 }
 
@@ -436,20 +452,22 @@ async function pollTrio(ctx, runtime) {
   if (!trio.enabled || trio.mode === 'off') return;
   const { messages } = readChatMessages(DEFAULT_PET);
   if (!messages.length) return;
-  if (trio.cursorCount < 0 || messages.length < trio.cursorCount) {
-    // 首次运行 / 文件被清空重写：只把游标锚到现在，不补投历史
-    saveTrio({ cursorCount: messages.length, lastError: '' });
+  const stampOf = (m) => (m && typeof m.ts === 'number' && Number.isFinite(m.ts) ? m.ts : 0);
+  const latestTs = messages.reduce((a, m) => Math.max(a, stampOf(m)), 0);
+  // memory.json 是固定长度的滑动窗口：条数不变、旧消息被裁掉，所以游标必须用时间戳
+  if (!trio.lastReadTs || trio.lastReadTs < 0 || trio.lastReadTs > latestTs) {
+    saveTrio({ lastReadTs: latestTs, cursorCount: messages.length, lastError: '' });
     return;
   }
-  if (messages.length === trio.cursorCount) return;
-  const fresh = messages.slice(trio.cursorCount);
+  const fresh = messages.filter((m) => stampOf(m) > trio.lastReadTs);
+  if (!fresh.length) return;
   const assistants = fresh.filter(
     (m) => m && m.role === 'assistant' && typeof m.content === 'string' && m.content.trim(),
   );
   const marked = assistants.filter((m) => WAKE_MARK_RE.test(m.content));
   const wanted = trio.mode === 'all' ? assistants : marked;
   if (!wanted.length) {
-    saveTrio({ cursorCount: messages.length });
+    saveTrio({ cursorCount: messages.length, lastReadTs: latestTs });
     return;
   }
   // all 模式：留到节流窗口过去再一起投，未到点就不推进游标
@@ -458,7 +476,7 @@ async function pollTrio(ctx, runtime) {
 
   const text = trioTextOf(wanted);
   if (!text) {
-    saveTrio({ cursorCount: messages.length });
+    saveTrio({ cursorCount: messages.length, lastReadTs: latestTs });
     return;
   }
   try {
@@ -470,6 +488,7 @@ async function pollTrio(ctx, runtime) {
     const sessionId = await wakeAgent(ctx, `〔大肥鱼〕${text}`);
     saveTrio({
       cursorCount: messages.length,
+      lastReadTs: latestTs,
       lastWakeAt: now,
       woken: trio.woken + 1,
       lastWakeText: text.slice(0, 200),
@@ -478,7 +497,7 @@ async function pollTrio(ctx, runtime) {
     runtime.lastTrio = `${new Date().toISOString()} 叫醒 …${String(sessionId).slice(-8)}`;
   } catch (err) {
     // 投不进去也推进游标：按「推送失败就跳过」的老规矩，不反复重试
-    saveTrio({ cursorCount: messages.length, lastWakeAt: now, lastError: String(err?.message ?? err) });
+    saveTrio({ cursorCount: messages.length, lastReadTs: latestTs, lastWakeAt: now, lastError: String(err?.message ?? err) });
   }
 }
 
@@ -486,13 +505,13 @@ async function pollTrio(ctx, runtime) {
 /** 碎碎念只写 /state 的气泡节点、不进 memory.json：盯 say 的 counter，
  *  发现新的一句带【叫小鲸】就投给 agent（对话回复那条路仍由 pollTrio 负责）。
  *  对话回复也写同一片 say，所以同一句话 10 分钟内投过就不再投第二次。 */
-async function pollWhisper(ctx, runtime) {
+async function pollWhisper(ctx, runtime, force = false) {
   const trio = trioState();
   if (!trio.enabled || trio.mode === 'off') return;
   const state = loadState();
   const now = Date.now();
-  // 碎碎念最长 10 分钟一句，30 秒查一次足够
-  if (now - Number(state.whisperCheckedAt || 0) < 30_000) return;
+  // 碎碎念气泡会被后续对话/提醒覆盖，5 秒查一次，尽量不漏
+  if (!force && now - Number(state.whisperCheckedAt || 0) < 5_000) return;
   let data;
   try {
     data = await callPet(ctx, { method: 'GET', path: '/state', timeoutMs: 8_000 });
@@ -1007,6 +1026,8 @@ async function eyeTick(ctx, runtime) {
     if (runtime) runtime.lastEye = `${EYE_STATE_TEXT[kind.state]}，这一轮按低频跳过`;
     return false;
   }
+  // 眼睛开口前先把气泡里还没收的碎碎念抢记下来，免得被这次的对话顶掉
+  if (runtime) await pollWhisper(ctx, runtime, true).catch(() => {});
   const title = String(probe.foreground.title).replace(/\s+/g, ' ').trim().slice(0, 50);
   const where = EYE_STATE_TEXT[kind.state] ?? '主人在用电脑';
   try {
@@ -1116,6 +1137,8 @@ function startPetMenuLoop(ctx) {
       try {
         let note;
         if (local === 'look') {
+          // 同上：先抢记气泡里的碎碎念，再开口
+          await pollWhisper(ctx, runtime, true).catch(() => {});
           const { said, imageBytes } = await lookAndTalk(ctx, petId);
           note = said ? `瞄了一眼（${Math.round(imageBytes / 1024)}KB）→ ${said.slice(0, 40)}` : '瞄了一眼，它没接上话';
         } else {
@@ -1140,24 +1163,6 @@ function startPetMenuLoop(ctx) {
         } catch {
           /* 连播报都失败就算了 */
         }
-      }
-      return;
-    }
-    if (label === MENU_DELIVER) {
-      try {
-        const { messages } = readChatMessages(petId);
-        const last = [...messages]
-          .reverse()
-          .find((m) => m && m.role === 'assistant' && typeof m.content === 'string' && m.content.trim());
-        if (!last) throw new Error('它还没说过话');
-        const said = last.content.replace(WAKE_MARK_RE, '').replace(/\s+/g, ' ').trim().slice(0, 900);
-        syncTrioCursor(petId);
-        const sessionId = await wakeAgent(ctx, `〔大肥鱼〕${said}`);
-        runtime.lastEvent = `${stamp} ${label}（${petId}）→ 已投递 …${sessionId.slice(-8)}`;
-        runtime.lastError = '';
-      } catch (err) {
-        runtime.lastEvent = `${stamp} ${label}（${petId}）→ 失败`;
-        runtime.lastError = String(err?.message ?? err);
       }
       return;
     }
@@ -1232,29 +1237,6 @@ function startPetMenuLoop(ctx) {
     callPet(ctx, { method: 'DELETE', path: '/menu/item', query: { owner: MENU_OWNER } }).catch(() => {});
   });
   return runtime;
-}
-
-/** 打开一个 http(s) 链接（Windows 默认浏览器），失败不致命。 */
-function openUrl(url) {
-  return new Promise((resolve) => {
-    try {
-      const child = spawn('cmd', ['/c', 'start', '', url], { detached: true, stdio: 'ignore', windowsHide: true });
-      child.on('error', () => resolve(false));
-      child.unref();
-      setTimeout(() => resolve(true), 200);
-    } catch {
-      resolve(false);
-    }
-  });
-}
-
-function isHttpUrl(value) {
-  try {
-    const parsed = new URL(String(value));
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
-  } catch {
-    return false;
-  }
 }
 
 // ── 插件入口 ────────────────────────────────────────────────────────────────
@@ -1430,6 +1412,134 @@ export function apply(ctx) {
     },
   });
 
+  // ── pet_walk：让她自己走去某个位置（借 dsh-pet 原生动画 + 位置接口） ──────
+  // 不碰 dsh-pet 代码：/anim 切走路动画、/position 直线补间，两步都是宿主现成端点。
+  const WALK_ANIM = '螃蟹走路';
+  const WALK_PRESETS = {
+    taskbar: { x: 0.86, y: 0.95 },
+    center: { x: 0.5, y: 0.5 },
+    left: { x: 0.12, y: 0.6 },
+    right: { x: 0.88, y: 0.6 },
+    'corner-br': { x: 0.9, y: 0.95 },
+    'corner-bl': { x: 0.1, y: 0.95 },
+    'corner-tr': { x: 0.9, y: 0.08 },
+    'corner-tl': { x: 0.1, y: 0.08 },
+  };
+  const clamp01 = (v) => Math.min(1, Math.max(0, v));
+  ctx.tools.register({
+    name: 'pet_walk',
+    description:
+      '让桌宠「大肥鱼」自己走去屏幕上的某个位置：先切「螃蟹走路」动画，再直线移动过去，走完回待机。适合她说「我想去任务栏那边」「去角落待着」时执行。dsh-pet 原生只认归一化坐标（0~1，屏幕左上角为 0,0），移动是平滑补间、速度默认慢悠悠；不修改 dsh-pet 任何代码。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        where: {
+          type: 'string',
+          enum: ['taskbar', 'center', 'left', 'right', 'corner-br', 'corner-bl', 'corner-tr', 'corner-tl'],
+          description: '快捷位置：taskbar=任务栏正上方，center=屏幕中央，left/right=左右侧，corner-* = 四角。给了 where 就不用给 x/y。',
+        },
+        x: { type: 'number', description: '横向归一化位置 0=最左 1=最右（与 where 二选一，需和 y 同时给）' },
+        y: { type: 'number', description: '纵向归一化位置 0=最上 1=最下（与 where 二选一，需和 x 同时给）' },
+        speed: { type: 'number', description: '移动速度，像素/秒，默认 420（慢悠悠），范围 120–900' },
+        pet: { type: 'string', description: '桌宠 id，默认 main（大肥鱼）。' },
+        surface: {
+          type: 'string',
+          enum: ['any', 'web', 'desktop', 'both'],
+          description: '期望在哪一端移动：any 不看 display；web/desktop/both 要求该宠物确实显示在对应端，否则拒绝。默认 any。',
+        },
+      },
+      required: [],
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          ok: { type: 'boolean' },
+          pet: { type: 'string' },
+          from: {
+            type: 'object',
+            additionalProperties: false,
+            properties: { x: { type: 'number' }, y: { type: 'number' } },
+            required: ['x', 'y'],
+          },
+          to: {
+            type: 'object',
+            additionalProperties: false,
+            properties: { x: { type: 'number' }, y: { type: 'number' } },
+            required: ['x', 'y'],
+          },
+          facing: { type: 'string' },
+          fromEstimated: { type: 'boolean' },
+          durationMs: { type: 'number' },
+        },
+        required: ['ok', 'pet', 'from', 'to', 'facing', 'durationMs', 'fromEstimated'],
+      },
+      render: textRenderer(
+        (v) =>
+          `已让 ${v.pet} ${v.fromEstimated ? '（起点按屏幕中心估算）' : ''}从 (${v.from.x.toFixed(2)}, ${v.from.y.toFixed(2)}) 走到 (${v.to.x.toFixed(2)}, ${v.to.y.toFixed(2)})，${v.durationMs}ms，面朝${v.facing === 'right' ? '右' : '左'}`,
+      ),
+    },
+    isConcurrencySafe: () => true,
+    async execute(args) {
+      const pet = petIdOf(args.pet);
+      const surface = args.surface === undefined ? 'any' : String(args.surface);
+      if (!SURFACES.includes(surface)) throw new Error(`pet_walk: surface 只能是 ${SURFACES.join(' / ')}`);
+
+      let target = null;
+      if (args.where !== undefined) {
+        const preset = WALK_PRESETS[String(args.where)];
+        if (!preset) throw new Error(`pet_walk: where 只能是 ${Object.keys(WALK_PRESETS).join(' / ')}`);
+        target = { ...preset };
+      } else {
+        const x = Number(args.x);
+        const y = Number(args.y);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) {
+          throw new Error('pet_walk: 要么给 where，要么同时给 x 和 y（0~1 的有限数字）');
+        }
+        target = { x: clamp01(x), y: clamp01(y) };
+      }
+
+      // 起点用 state 里上次写入的 position 近似（宿主没有「当前坐标」读接口，只能这样估）
+      let from = null;
+      try {
+        const st = await callPet(ctx, { method: 'GET', path: '/state', query: { pet }, timeoutMs: 8_000 });
+        const d = st?.pets?.[pet]?.position?.data;
+        if (d && Number.isFinite(d.x) && Number.isFinite(d.y)) from = { x: d.x, y: d.y };
+      } catch {
+        /* 读不到就按屏幕中心估，不影响移动 */
+      }
+      const fromEstimated = from === null;
+      if (from === null) from = { x: 0.5, y: 0.5 };
+
+      // 屏幕尺寸只用来估时长，不影响落点；本机 1920×1200
+      const distPx = Math.hypot((target.x - from.x) * 1920, (target.y - from.y) * 1200);
+      const speed = Number.isFinite(Number(args.speed)) ? Math.min(900, Math.max(120, Number(args.speed))) : 260;
+      const durationMs = fromEstimated ? 2_500 : Math.min(8_000, Math.max(1200, Math.round((distPx / speed) * 1000)));
+      const facing = target.x >= from.x ? 'right' : 'left';
+
+      // 1) 切走路动画（朝方向）；2) 直线补间移过去
+      await callPet(ctx, {
+        method: 'POST',
+        path: '/anim',
+        query: { pet, surface },
+        body: { name: WALK_ANIM, facing },
+      });
+      const res = await callPet(ctx, {
+        method: 'POST',
+        path: '/position',
+        query: { pet, surface },
+        body: { x: target.x, y: target.y, mode: 'line', duration: durationMs },
+      });
+      const to = {
+        x: Number.isFinite(res?.x) ? res.x : target.x,
+        y: Number.isFinite(res?.y) ? res.y : target.y,
+      };
+      return { ok: true, pet, from, to, facing, durationMs, fromEstimated };
+    },
+  });
+
   // ── pet_chat：真对话（人设 + 记忆 + 模型） ────────────────────────────────
   ctx.tools.register({
     name: 'pet_chat',
@@ -1535,70 +1645,6 @@ export function apply(ctx) {
         workState: typeof work?.state === 'string' ? work.state : '',
         workTask: typeof work?.task === 'string' ? work.task : '',
       };
-    },
-  });
-
-  // ── pet_watch：一起看片 ─────────────────────────────────────────────────
-  ctx.tools.register({
-    name: 'pet_watch',
-    description:
-      '一起看片：把要看的视频/网页交给它，它会在气泡里应一声，并把「正在看什么」记进共享状态，后面聊到可以接上。open=true（默认）时用系统默认浏览器打开链接——用户事先同意过为看资料/刷 B 站打开浏览器。链接必须是 http/https。',
-    parameters: {
-      type: 'object',
-      additionalProperties: false,
-      properties: {
-        title: { type: 'string', description: '在看什么，比如「B 站：为什么鲸鱼会搁浅」。' },
-        url: { type: 'string', description: '可选，http/https 链接；给了才会打开。' },
-        note: { type: 'string', description: '可选，要它特别注意的点（比如「留意第 3 分钟那个实验」）。' },
-        open: { type: 'boolean', description: '是否用默认浏览器打开 url，默认 true。' },
-        pet: { type: 'string', description: '桌宠 id，默认 main。' },
-      },
-      required: ['title'],
-    },
-    output: {
-      schema: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          ok: { type: 'boolean' },
-          pet: { type: 'string' },
-          title: { type: 'string' },
-          opened: { type: 'boolean' },
-          said: { type: 'string' },
-        },
-        required: ['ok', 'pet', 'title', 'opened', 'said'],
-      },
-      render: textRenderer((v) => `一起看：${v.title}${v.opened ? '（已在浏览器打开）' : ''}\n${v.said}`),
-    },
-    isConcurrencySafe: () => false,
-    async execute(args) {
-      const title = String(args.title ?? '').trim();
-      if (!title) throw new Error('pet_watch: title 不能为空');
-      const pet = petIdOf(args.pet);
-      const url = args.url === undefined || args.url === null ? '' : String(args.url).trim();
-      if (url && !isHttpUrl(url)) throw new Error('pet_watch: url 只能是 http/https 链接');
-      const wantOpen = args.open !== false;
-
-      let opened = false;
-      if (url && wantOpen) opened = await openUrl(url);
-
-      updateState((state) => {
-        state.watch = { pet, title, url, note: args.note === undefined ? '' : String(args.note), at: new Date().toISOString() };
-      });
-
-      const said = `好呀，看「${title}」！`;
-      try {
-        const prompt = `主人刚说要一起看：${title}${args.note ? `（特别留意：${args.note}）` : ''}。用一句话应下来，顺手说个你会留意的点，别超过 40 字。`;
-        const data = await callPet(ctx, { method: 'POST', path: '/chat', query: { pet, surface: 'any' }, body: { text: prompt }, timeoutMs: 90_000 });
-        const reply = typeof data?.text === 'string' ? data.text.trim() : '';
-        if (reply) {
-          return { ok: true, pet, title, opened, said: reply };
-        }
-      } catch {
-        /* 它没接上话也不影响看片 */
-      }
-      await callPet(ctx, { method: 'POST', path: '/broadcast', query: { pet, surface: 'any' }, body: { text: said, duration: 9000 } });
-      return { ok: true, pet, title, opened, said };
     },
   });
 
