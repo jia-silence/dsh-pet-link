@@ -46,6 +46,10 @@ const DEFAULT_PET = 'main';
 const PET_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 /** broadcast/chat 的 surface 门禁：any 不看 display，其余三值要求 display 覆盖该端。 */
 const SURFACES = ['any', 'web', 'desktop', 'both'];
+/** 每只宠物只允许一个移动任务：新任务进来时旧任务作废（见 pet_walk）。 */
+const walkTokens = new Map();
+/** 平台 /position line 补间的实际速度上限（px/s，实测约 85），请求更快不会真的更快。 */
+const PLATFORM_WALK_PX_S = 85;
 
 /** 右键菜单 owner（一个 owner 一份整体覆盖的列表）。 */
 const MENU_OWNER = 'pet-link';
@@ -64,6 +68,20 @@ export const inject = ['tools'];
 
 // ── 基础工具 ────────────────────────────────────────────────────────────────
 
+/** 只接受 http://127.0.0.1|localhost|[::1]:port 形态的地址。 */
+function localOriginOf(raw) {
+  if (typeof raw !== 'string' || !raw) return null;
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== 'http:') return null;
+    if (!['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)) return null;
+    if (!url.port) return null;
+    return url.origin;
+  } catch {
+    return null;
+  }
+}
+
 /** 从 webServer 服务取本机回环地址（端口每次启动都变，必须运行时取）。 */
 function resolveOrigin(ctx) {
   let ws;
@@ -74,7 +92,8 @@ function resolveOrigin(ctx) {
   }
   if (!ws) return null;
   try {
-    if (typeof ws.origin === 'string' && ws.origin) return ws.origin;
+    const local = localOriginOf(ws.origin);
+    if (local) return local;
   } catch {
     /* 尚未 listen */
   }
@@ -96,12 +115,12 @@ function petIdOf(raw) {
  * 调一次 pet 的 HTTP 接口。业务失败（ok:false）与协议失败（非 2xx）都抛错，
  * 让模型看到原因，而不是拿到一个假装成功的空结果。
  */
-async function callPet(ctx, { method, path, query, body, timeoutMs = 15_000 }) {
+async function callPet(ctx, { method, path, query, body, timeoutMs = 15_000, signal }) {
   const origin = resolveOrigin(ctx);
   if (!origin) throw new Error('pet-link: webServer 服务不可用，拿不到本机端口（当前 profile 没有网页端？）');
   const search = query && Object.keys(query).length > 0 ? `?${new URLSearchParams(query)}` : '';
   const url = `${origin}${ROUTE_PREFIX}${path}${search}`;
-  const init = { method, signal: AbortSignal.timeout(timeoutMs) };
+  const init = { method, signal: combineSignals(timeoutMs, signal), redirect: 'error' };
   if (body !== undefined) {
     init.headers = { 'content-type': 'application/json' };
     init.body = JSON.stringify(body);
@@ -122,12 +141,47 @@ async function callPet(ctx, { method, path, query, body, timeoutMs = 15_000 }) {
     throw new Error(`pet-link: ${reason}${message ? `：${message}` : ''}`);
   }
   if (!res.ok) throw new Error(`pet-link: HTTP ${res.status}：${raw.slice(0, 200)}`);
+  if (data === null || typeof data !== 'object') {
+    throw new Error(`pet-link: 应答结构异常（HTTP ${res.status}）：${raw.slice(0, 120)}`);
+  }
   return data;
 }
 
 const textRenderer = (format) => (_args, value) => [{ type: 'text', text: format(value) }];
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const sleep = (ms, signal) =>
+  new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error('pet-link: 插件已卸载'));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error('pet-link: 插件已卸载'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+
+/** 子进程统一登记：卸载时一起收掉，避免热重载后旧进程还活着。 */
+const activeChildren = new Set();
+function spawnTracked(...args) {
+  const child = spawn(...args);
+  activeChildren.add(child);
+  child.on('close', () => activeChildren.delete(child));
+  child.on('error', () => activeChildren.delete(child));
+  return child;
+}
+
+/** 超时 + 插件生命周期，两个信号取并集。 */
+function combineSignals(timeoutMs, extra) {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  if (!extra) return timeout;
+  return typeof AbortSignal.any === 'function' ? AbortSignal.any([timeout, extra]) : timeout;
+}
 
 // ── 持久状态（最近事件、在看什么） ──────────────────────────────────────────
 
@@ -145,28 +199,89 @@ function profileDir() {
   } catch {
     /* 推不出来就退到临时目录 */
   }
-  return os.tmpdir();
+  return path.join(os.tmpdir(), 'dsh-pet-link-state');
 }
 
 function statePath() {
   return path.join(profileDir(), 'dsh-pet-link.state.json');
 }
 
+/** 状态文件读/写失败的原因；非空时「眼睛默认开」这类默认值按关闭处理。 */
+let stateError = '';
+
+let stateCache = null;
+let stateCacheMtime = 0;
+let stateCacheAt = 0;
+const STATE_CACHE_TTL_MS = 500;
+
 function loadState() {
+  const target = statePath();
   try {
-    const parsed = JSON.parse(fs.readFileSync(statePath(), 'utf8'));
-    return parsed && typeof parsed === 'object' ? parsed : {};
+    const st = fs.statSync(target);
+    if (stateCache && st.mtimeMs === stateCacheMtime && Date.now() - stateCacheAt < STATE_CACHE_TTL_MS) {
+      return stateCache;
+    }
   } catch {
+    /* 文件不存在或 stat 失败：继续走读盘 */
+  }
+  let raw;
+  try {
+    raw = fs.readFileSync(target, 'utf8');
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      stateError = '';
+      return {};
+    }
+    stateError = `read:${err?.code ?? 'error'}`;
+    return {};
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    stateError = '';
+    const next = parsed && typeof parsed === 'object' ? parsed : {};
+    stateCache = next;
+    stateCacheAt = Date.now();
+    try {
+      stateCacheMtime = fs.statSync(target).mtimeMs;
+    } catch {
+      stateCacheMtime = 0;
+    }
+    return next;
+  } catch {
+    stateError = 'parse';
+    stateCache = null;
+    try {
+      fs.renameSync(statePath(), `${statePath()}.corrupt-${Date.now()}`);
+    } catch {
+      /* 备份不了也不阻塞启动 */
+    }
     return {};
   }
 }
 
 function saveState(next) {
+  const target = statePath();
+  const tmp = `${target}.tmp-${process.pid}`;
   try {
-    fs.mkdirSync(path.dirname(statePath()), { recursive: true });
-    fs.writeFileSync(statePath(), JSON.stringify(next, null, 2), 'utf8');
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8');
+    fs.renameSync(tmp, target);
+    stateError = '';
+    stateCache = next;
+    stateCacheAt = Date.now();
+    try {
+      stateCacheMtime = fs.statSync(target).mtimeMs;
+    } catch {
+      stateCacheMtime = 0;
+    }
+    return true;
   } catch {
-    /* 状态落盘失败不该让一次读状态报错 */
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      /* ignore */
+    }
+    return false;
   }
 }
 
@@ -189,10 +304,16 @@ function updateState(mutate) {
 
 /** 唤醒标记：它写【叫小鲸】【〔叫小鲸〕】【[叫小鲸]】都算。 */
 const WAKE_MARK_RE = /[【〔\[]\s*叫\s*小鲸\s*[】〕\]]/;
+function flatWhisper(text) {
+  return String(text).replace(WAKE_MARK_RE, '').replace(/\s+/g, ' ').trim();
+}
+
 /** 一条递过来的话最多截多长。 */
 const TRIO_TEXT_MAX = 800;
 /** all 模式两次唤醒之间至少隔多久（合并这一窗口里的多条）。 */
 const TRIO_ALL_GAP_MS = 90_000;
+/** smart 模式两次投递之间的下限，避免桌宠连环碎碎念刷屏。 */
+const TRIO_SMART_GAP_MS = 30_000;
 
 /** 记忆文件位置：环境变量 → ~/.dsh/dsh-pet/memory.json（Junction，最稳）→ D 盘小屋。 */
 function resolveMemoryPath() {
@@ -246,6 +367,8 @@ function trioState() {
     mode: trio.mode === 'all' || trio.mode === 'off' ? trio.mode : 'smart',
     cursorCount: Number.isFinite(trio.cursorCount) ? trio.cursorCount : -1,
     lastReadTs: Number.isFinite(trio.lastReadTs) ? trio.lastReadTs : 0,
+    inboxTs: Number.isFinite(trio.inboxTs) ? trio.inboxTs : 0,
+    deliverFails: Number.isFinite(trio.deliverFails) ? trio.deliverFails : 0,
     lastWakeAt: Number.isFinite(trio.lastWakeAt) ? trio.lastWakeAt : 0,
     woken: Number.isFinite(trio.woken) ? trio.woken : 0,
     lastWakeText: typeof trio.lastWakeText === 'string' ? trio.lastWakeText : '',
@@ -342,10 +465,14 @@ function readJournal() {
 
 function writeJournal(entries) {
   const file = resolveJournalPath();
-  const trimmed =
-    entries.length > JOURNAL_MAX_LINES ? entries.slice(entries.length - JOURNAL_MAX_LINES) : entries;
+  // anchor 是它的自我定位，不能被 600 行上限裁掉（P2-10）
+  const anchor = entries.find((entry) => entry && entry.kind === 'anchor');
+  const rest = entries.filter((entry) => entry && entry.kind !== 'anchor');
+  const keep = JOURNAL_MAX_LINES - (anchor ? 1 : 0);
+  const trimmed = rest.length > keep ? rest.slice(rest.length - keep) : rest;
+  const out = anchor ? [anchor, ...trimmed] : trimmed;
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, trimmed.map((entry) => JSON.stringify(entry)).join('\n') + '\n', 'utf8');
+  fs.writeFileSync(file, out.map((entry) => JSON.stringify(entry)).join('\n') + '\n', 'utf8');
   return file;
 }
 
@@ -473,6 +600,7 @@ async function pollTrio(ctx, runtime) {
   // all 模式：留到节流窗口过去再一起投，未到点就不推进游标
   const now = Date.now();
   if (trio.mode === 'all' && now - trio.lastWakeAt < TRIO_ALL_GAP_MS) return;
+  if (trio.mode === 'smart' && now - trio.lastWakeAt < TRIO_SMART_GAP_MS) return;
 
   const text = trioTextOf(wanted);
   if (!text) {
@@ -480,24 +608,42 @@ async function pollTrio(ctx, runtime) {
     return;
   }
   try {
-    if (await targetSessionBusy(ctx).catch(() => false)) {
+    const sc = ctx.get('sessionController');
+    const sessionId = await pickTargetSession(sc, AbortSignal.timeout(15_000));
+    if (await targetSessionBusy(ctx, sessionId).catch(() => false)) {
       // 主人那边正忙着：这一轮先不投，游标也不推进，等它闲下来再递
       runtime.lastTrio = `${new Date().toISOString()} 等主人这一轮跑完再递`;
       return;
     }
-    const sessionId = await wakeAgent(ctx, `〔大肥鱼〕${text}`);
+    const wokenId = await wakeAgent(ctx, `〔大肥鱼〕${text}`, sessionId);
+    // 记进跨通道去重表：同一句话别再被 pollWhisper 投一次
+    const key = flatWhisper(text).slice(0, 200);
+    updateState((s) => {
+      const map = s.whisperSeen && typeof s.whisperSeen === 'object' ? s.whisperSeen : {};
+      map[key] = now;
+      for (const [k, v] of Object.entries(map)) if (now - Number(v || 0) > 24 * 3600_000) delete map[k];
+      s.whisperSeen = map;
+    });
     saveTrio({
       cursorCount: messages.length,
       lastReadTs: latestTs,
       lastWakeAt: now,
       woken: trio.woken + 1,
       lastWakeText: text.slice(0, 200),
+      deliverFails: 0,
       lastError: '',
     });
-    runtime.lastTrio = `${new Date().toISOString()} 叫醒 …${String(sessionId).slice(-8)}`;
+    runtime.lastTrio = `${new Date().toISOString()} 叫醒 …${String(wokenId).slice(-8)}`;
   } catch (err) {
-    // 投不进去也推进游标：按「推送失败就跳过」的老规矩，不反复重试
-    saveTrio({ cursorCount: messages.length, lastReadTs: latestTs, lastWakeAt: now, lastError: String(err?.message ?? err) });
+    // 失败不推进游标：最多重试 3 轮，之后才跳过，免得消息永久丢失
+    const fails = trio.deliverFails + 1;
+    const message = String(err?.message ?? err);
+    if (fails < 3) {
+      saveTrio({ deliverFails: fails, lastError: message });
+      runtime.lastTrio = `${new Date().toISOString()} 投递失败（第 ${fails} 次，下轮重试）`;
+      return;
+    }
+    saveTrio({ cursorCount: messages.length, lastReadTs: latestTs, lastWakeAt: now, deliverFails: 0, lastError: message });
   }
 }
 
@@ -544,7 +690,7 @@ async function pollWhisper(ctx, runtime, force = false) {
     return;
   }
   const seen = state.whisperSeen && typeof state.whisperSeen === 'object' ? state.whisperSeen : {};
-  const key = text.slice(0, 200);
+  const key = flatWhisper(text).slice(0, 200);
   if (Number(seen[key] || 0) > now - 10 * 60_000) {
     updateState((s) => {
       s.whisperCheckedAt = now;
@@ -552,7 +698,7 @@ async function pollWhisper(ctx, runtime, force = false) {
     });
     return;
   }
-  const flat = text.replace(WAKE_MARK_RE, '').replace(/\s+/g, ' ').trim();
+  const flat = flatWhisper(text);
   if (!flat) {
     updateState((s) => {
       s.whisperCheckedAt = now;
@@ -561,14 +707,16 @@ async function pollWhisper(ctx, runtime, force = false) {
     return;
   }
   try {
-    if (await targetSessionBusy(ctx).catch(() => false)) {
+    const sc = ctx.get('sessionController');
+    const sessionId = await pickTargetSession(sc, AbortSignal.timeout(15_000));
+    if (await targetSessionBusy(ctx, sessionId).catch(() => false)) {
       // 主人那边正忙着：这一轮先不投，游标也不推进，等它闲下来再递
       runtime.lastWhisper = `${new Date().toISOString()} 等主人这一轮跑完再递`;
       return;
     }
     const body =
       flat.length > TRIO_TEXT_MAX ? `${flat.slice(0, TRIO_TEXT_MAX - 1)}…（碎碎念全文见气泡）` : flat;
-    const sessionId = await wakeAgent(ctx, `〔大肥鱼·碎碎念〕${body}`);
+    const wokenId = await wakeAgent(ctx, `〔大肥鱼·碎碎念〕${body}`, sessionId);
     updateState((s) => {
       s.whisperCheckedAt = now;
       s.whisperSayCounter = counter;
@@ -579,7 +727,7 @@ async function pollWhisper(ctx, runtime, force = false) {
       }
       s.whisperSeen = map;
     });
-    runtime.lastWhisper = `${new Date().toISOString()} 碎碎念叫醒 …${String(sessionId).slice(-8)}`;
+    runtime.lastWhisper = `${new Date().toISOString()} 碎碎念叫醒 …${String(wokenId).slice(-8)}`;
     // 这句碎碎念也是它自己的经历，顺手记进日记
     try {
       appendJournal({ ts: now, kind: 'talk', text: `你嘟囔了一句「${flat.slice(0, 40)}」` });
@@ -587,10 +735,9 @@ async function pollWhisper(ctx, runtime, force = false) {
       /* 写日记失败不影响投递 */
     }
   } catch (err) {
-    // 投不进去也推进游标：老规矩，失败不反复重试
+    // 失败不推进 counter：30 秒后再试
     updateState((s) => {
-      s.whisperCheckedAt = now;
-      s.whisperSayCounter = counter;
+      s.whisperCheckedAt = now + 30_000;
     });
     runtime.lastWhisper = `${new Date().toISOString()} 碎碎念投递失败：${String(err?.message ?? err)}`;
   }
@@ -646,14 +793,15 @@ function pythonCandidates() {
 
 function runPython(python, script, out, width, quality) {
   return new Promise((resolve, reject) => {
-    const child = spawn(python, [script, out, String(width), String(quality)], { windowsHide: true });
+    const child = spawnTracked(python, [script, out, String(width), String(quality)], { windowsHide: true });
     let stderr = '';
     child.stderr.on('data', (chunk) => {
       stderr += chunk.toString();
     });
+    let timedOut = false;
     const timer = setTimeout(() => {
-      child.kill();
-      reject(new Error('pet-link: 截屏超时'));
+      timedOut = true;
+      child.kill('SIGKILL');
     }, 25_000);
     child.on('error', (err) => {
       clearTimeout(timer);
@@ -661,7 +809,8 @@ function runPython(python, script, out, width, quality) {
     });
     child.on('close', (code) => {
       clearTimeout(timer);
-      if (code === 0) resolve();
+      if (timedOut) reject(new Error('pet-link: 截屏超时'));
+      else if (code === 0) resolve();
       else reject(new Error(`pet-link: 截屏失败（${python} exit ${code}）${stderr.trim().slice(0, 160)}`));
     });
   });
@@ -671,7 +820,8 @@ function runPython(python, script, out, width, quality) {
 async function captureScreen() {
   const script = path.join(path.dirname(fileURLToPath(import.meta.url)), 'capture.py');
   if (!fs.existsSync(script)) throw new Error('pet-link: 缺少 capture.py，插件包不完整');
-  const out = path.join(os.tmpdir(), `dsh-pet-look-${Date.now()}.jpg`);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'petlink-shot-'));
+  const out = path.join(tmpDir, 'shot.jpg');
   let lastError = null;
   try {
     for (const [width, quality] of [[1280, 72], [960, 55]]) {
@@ -689,7 +839,7 @@ async function captureScreen() {
       }
     }
   } finally {
-    fs.rmSync(out, { force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
   throw lastError ?? new Error('pet-link: 截屏失败');
 }
@@ -802,7 +952,7 @@ let healthCheckedAt = 0;
 async function tickHealth(ctx, { force = false, ephemeral = false } = {}) {
   const now = Date.now();
   if (healthBusy || (!force && now - healthCheckedAt < 60_000)) return null;
-  healthCheckedAt = now;
+  if (!ephemeral) healthCheckedAt = now;
   const health = healthState();
   if (!health.enabled) return null;
   if (health.mutedUntil > now) return null;
@@ -818,14 +968,14 @@ async function tickHealth(ctx, { force = false, ephemeral = false } = {}) {
     if (!force) return null;
   }
   if (!force && health.nextAt > now) return null;
-  if (!force && !(await someoneAround(ctx))) {
-    // 人不在：不打扰，也不把这一格算成已弹，直接挂到下一个钟点
-    saveHealth({ nextAt: nextSlot(now) });
-    return null;
-  }
-
+  // 先拿锁再 await：否则 test 可能在等待 someoneAround 期间重入（P2-02）
   healthBusy = true;
   try {
+    if (!force && !(await someoneAround(ctx))) {
+      // 人不在：不打扰，也不把这一格算成已弹，直接挂到下一个钟点
+      saveHealth({ nextAt: nextSlot(now) });
+      return null;
+    }
     const poolName = poolFor(now);
     const pool = HEALTH_POOL[poolName];
     const index = health.indexByPool[poolName] ?? 0;
@@ -849,8 +999,8 @@ async function tickHealth(ctx, { force = false, ephemeral = false } = {}) {
     }
     return text;
   } catch {
-    // 它睡着或被锁：下一个钟点再来，不占提醒序号
-    saveHealth({ nextAt: nextSlot(now) });
+    // 它睡着或被锁：下一个钟点再来，不占提醒序号；test 不改真节奏
+    if (!ephemeral) saveHealth({ nextAt: nextSlot(now) });
     return null;
   } finally {
     healthBusy = false;
@@ -893,7 +1043,7 @@ function eyeState() {
   const eye = raw && typeof raw === 'object' ? raw : {};
   const interval = Number(eye.intervalMinutes);
   return {
-    enabled: eye.enabled !== false,
+    enabled: eye.enabled !== false && stateError === '',
     intervalMinutes: Number.isFinite(interval)
       ? Math.min(EYE_MAX_INTERVAL_MIN, Math.max(EYE_MIN_INTERVAL_MIN, Math.round(interval)))
       : EYE_DEFAULT_INTERVAL_MIN,
@@ -920,14 +1070,20 @@ function saveEye(patch) {
 function runProbe(python) {
   return new Promise((resolve, reject) => {
     const script = path.join(path.dirname(fileURLToPath(import.meta.url)), 'probe.py');
-    const child = spawn(python, [script], { windowsHide: true });
+    const child = spawnTracked(python, [script], { windowsHide: true });
     const out = [];
+    let outLen = 0;
     let err = '';
     const timer = setTimeout(() => {
       child.kill();
       reject(new Error('pet-link: 环境探测超时'));
     }, 8_000);
-    child.stdout.on('data', (chunk) => out.push(chunk));
+    child.stdout.on('data', (chunk) => {
+      if (outLen < 1_048_576) {
+        out.push(chunk);
+        outLen += chunk.length;
+      }
+    });
     child.stderr.on('data', (chunk) => {
       err += chunk.toString();
     });
@@ -992,6 +1148,19 @@ const EYE_STATE_TEXT = {
   other: '主人在用电脑',
 };
 
+/** 所有截图入口的统一闸门：探测失败、会议/视频、锁屏、眼睛关闭或静音一律拒绝。 */
+async function screenshotGuard({ allowVideo = false } = {}) {
+  const probe = await probeDesktop();
+  const kind = classifyDesktop(probe);
+  if (kind.state === 'meeting') throw new Error(`pet-link: ${kind.reason}，这次不截屏`);
+  if (!allowVideo && kind.state === 'video') throw new Error(`pet-link: ${kind.reason}，这次不截屏`);
+  if (kind.state === 'none') throw new Error('pet-link: 桌面不活跃（锁屏/黑屏），这次不截屏');
+  const eye = eyeState();
+  if (!eye.enabled) throw new Error('pet-link: 眼睛已关闭，这次不截屏');
+  if (eye.mutedUntil > Date.now()) throw new Error('pet-link: 眼睛静音中，这次不截屏');
+  return { probe, kind };
+}
+
 /** 到点了才探：先问环境，过了闸门才截图+生成。平时几乎零开销。 */
 async function eyeTick(ctx, runtime) {
   const eye = eyeState();
@@ -1002,6 +1171,11 @@ async function eyeTick(ctx, runtime) {
   // 先用最短的节奏挡一道，省掉绝大多数探测
   if (now - eye.lastEyeAt < eye.intervalMinutes * 60_000) return false;
   if (now - eye.lastEyeAt < EYE_MIN_GAP_MS) return false;
+  // 先把气泡里还没收的碎碎念抢记下来，免得被这次对话顶掉；放在探测前，缩短「探测→截图」之间的等待
+  if (runtime) await pollWhisper(ctx, runtime, true).catch(() => {});
+  // 等待期间可能被关了/静音了：重新读一次再决定
+  const eyeNow = eyeState();
+  if (!eyeNow.enabled || eyeNow.mutedUntil > Date.now()) return false;
   saveEye({ lastCheckAt: now });
 
   let probe;
@@ -1026,8 +1200,6 @@ async function eyeTick(ctx, runtime) {
     if (runtime) runtime.lastEye = `${EYE_STATE_TEXT[kind.state]}，这一轮按低频跳过`;
     return false;
   }
-  // 眼睛开口前先把气泡里还没收的碎碎念抢记下来，免得被这次的对话顶掉
-  if (runtime) await pollWhisper(ctx, runtime, true).catch(() => {});
   const title = String(probe.foreground.title).replace(/\s+/g, ' ').trim().slice(0, 50);
   const where = EYE_STATE_TEXT[kind.state] ?? '主人在用电脑';
   try {
@@ -1057,12 +1229,9 @@ async function eyeTick(ctx, runtime) {
 
 /** 主人点名要看：跳过时间闸门，但仍避开会议/网课。 */
 async function eyeLookNow(ctx, hint = '', petId = DEFAULT_PET) {
-  const probe = await probeDesktop().catch(() => null);
-  const title = probe ? String(probe.foreground.title).replace(/\s+/g, ' ').trim().slice(0, 50) : '';
-  if (probe) {
-    const kind = classifyDesktop(probe);
-    if (kind.state === 'meeting') throw new Error(`pet-link: ${kind.reason}，这次不截屏`);
-  }
+  // 点名要看也走统一闸门：探测失败不再「硬截」，会议/视频/静音/关闭一律拒绝
+  const { probe } = await screenshotGuard();
+  const title = String(probe.foreground.title).replace(/\s+/g, ' ').trim().slice(0, 50);
   const extra = [title ? `主人正在用「${title}」` : '', hint].filter(Boolean).join('，');
   const { said, imageBytes } = await lookAndTalk(ctx, petId, extra);
   saveEye({ lastEyeAt: Date.now(), lastSaid: said, lastSkip: '', lastError: '', fired: eyeState().fired + 1 });
@@ -1088,14 +1257,14 @@ async function pickTargetSession(sc, signal) {
   return target.sessionId;
 }
 
-async function wakeAgent(ctx, text) {
+async function wakeAgent(ctx, text, sessionIdArg) {
   const sc = ctx.get('sessionController');
   if (!sc) throw new Error('pet-link: sessionController 服务不可用');
   if (typeof sc.list !== 'function' || typeof sc.prompt !== 'function') {
     throw new Error('pet-link: sessionController 上没有 list/prompt');
   }
   const signal = AbortSignal.timeout(15_000);
-  const sessionId = await pickTargetSession(sc, signal);
+  const sessionId = sessionIdArg || (await pickTargetSession(sc, signal));
   await sc.prompt({ sessionId, content: [{ type: 'text', text }], requestId: randomUUID() }, signal);
   return sessionId;
 }
@@ -1104,11 +1273,11 @@ async function wakeAgent(ctx, text) {
  * 目标会话正忙（这一轮还没跑完 / 输入框里压着排队消息）时先别投。
  * 硬投会塞进输入队列，界面上看着像主人自己打了一句没发出去的话。
  */
-async function targetSessionBusy(ctx) {
+async function targetSessionBusy(ctx, sessionIdArg) {
   const sc = ctx.get('sessionController');
   if (!sc || typeof sc.list !== 'function' || typeof sc.state !== 'function') return false;
   const signal = AbortSignal.timeout(15_000);
-  const sessionId = await pickTargetSession(sc, signal);
+  const sessionId = sessionIdArg || (await pickTargetSession(sc, signal));
   const state = await sc.state({ sessionId }, signal);
   const queued = Array.isArray(state?.queue) ? state.queue.length : 0;
   return Boolean(state && (state.running || queued > 0));
@@ -1127,6 +1296,7 @@ function startPetMenuLoop(ctx) {
     journalProvider: '',
   };
   let disposed = false;
+  const life = new AbortController();
 
   const handleClick = async (label, petId) => {
     const stamp = new Date().toISOString();
@@ -1139,6 +1309,7 @@ function startPetMenuLoop(ctx) {
         if (local === 'look') {
           // 同上：先抢记气泡里的碎碎念，再开口
           await pollWhisper(ctx, runtime, true).catch(() => {});
+          await screenshotGuard();
           const { said, imageBytes } = await lookAndTalk(ctx, petId);
           note = said ? `瞄了一眼（${Math.round(imageBytes / 1024)}KB）→ ${said.slice(0, 40)}` : '瞄了一眼，它没接上话';
         } else {
@@ -1187,22 +1358,38 @@ function startPetMenuLoop(ctx) {
     }
   };
 
+  // 独立的小循环：各自节奏，慢任务不再互相堵（P1-04）
+  const timers = new Set();
+  const schedule = (fn, ms) => {
+    const timer = setTimeout(fn, ms);
+    timers.add(timer);
+    timer.unref?.();
+    return timer;
+  };
+  const startLoop = (name, intervalMs, fn) => {
+    const tick = async () => {
+      if (disposed) return;
+      try {
+        await fn();
+      } catch (err) {
+        runtime.lastError = `${name}: ${String(err?.message ?? err)}`;
+      }
+      if (!disposed) schedule(tick, intervalMs);
+    };
+    schedule(tick, Math.min(intervalMs, 3_000));
+  };
+  startLoop('health', 60_000, () => tickHealth(ctx));
+  startLoop('trio', 10_000, () => pollTrio(ctx, runtime));
+  startLoop('whisper', 5_000, () => pollWhisper(ctx, runtime));
+  startLoop('eye', 60_000, () => eyeTick(ctx, runtime));
+  startLoop('journal', 60_000, () => registerJournal(ctx, runtime));
+
   const run = async () => {
     let backoff = 1_000;
     while (!disposed) {
       try {
-        // 每轮（约 9 秒）顺带问一次健康节奏该不该吱声
-        await tickHealth(ctx).catch(() => {});
-        // 顺带看一眼大肥鱼有没有新说的话（三人行的反向通道）
-        await pollTrio(ctx, runtime).catch(() => {});
-        // 碎碎念只进 /state 气泡、不进 memory.json，单独盯一下
-        await pollWhisper(ctx, runtime).catch(() => {});
-        // 大肥鱼日记：给它一份按事件记的长期记忆（dsh-pet 的记忆插槽，幂等注册）
-        registerJournal(ctx, runtime);
-        // 眼睛：到点、非会议/视频才瞄一眼（多数轮次在这里一行就返回）
-        await eyeTick(ctx, runtime).catch(() => {});
         if (!runtime.registered) {
-          await callPet(ctx, { method: 'POST', path: '/menu/item', body: { owner: MENU_OWNER, labels: MENU_LABELS, target: 'both' } });
+          await callPet(ctx, { method: 'POST', path: '/menu/item', body: { owner: MENU_OWNER, labels: MENU_LABELS, target: 'both' }, signal: life.signal });
           runtime.registered = true;
           runtime.lastError = '';
         }
@@ -1211,6 +1398,7 @@ function startPetMenuLoop(ctx) {
           path: '/menu/events',
           query: { owner: MENU_OWNER, wait: '9000' },
           timeoutMs: 20_000,
+          signal: life.signal,
         });
         backoff = 1_000;
         // 长轮询能正常返回，说明这条通道此刻是通的：把上一次的错误清掉，
@@ -1224,7 +1412,7 @@ function startPetMenuLoop(ctx) {
         runtime.lastError = String(err?.message ?? err);
         // owner 掉了（DSH/pet 重启）→ 重新注册一次
         if (!runtime.registered || /unknown-owner|404/.test(runtime.lastError)) runtime.registered = false;
-        await sleep(backoff);
+        await sleep(backoff, life.signal);
         backoff = Math.min(backoff * 2, 30_000);
       }
     }
@@ -1233,6 +1421,16 @@ function startPetMenuLoop(ctx) {
   run();
   ctx.effect(() => () => {
     disposed = true;
+    life.abort();
+    for (const timer of timers) clearTimeout(timer);
+    timers.clear();
+    for (const child of activeChildren) {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        /* ignore */
+      }
+    }
     // 顺手把菜单摘掉，别留幽灵项
     callPet(ctx, { method: 'DELETE', path: '/menu/item', query: { owner: MENU_OWNER } }).catch(() => {});
   });
@@ -1285,17 +1483,19 @@ async function pushBubble(ctx, text, { force = false } = {}) {
   const now = Date.now();
   if (now - notifyRuntime.lastAt < NOTIFY_GAP_MS) return false;
   if (text === notifyRuntime.lastText && now - notifyRuntime.lastAt < NOTIFY_REPEAT_MS) return false;
+  // 先占坑再发：并发事件不会同时通过节流（P2-09）
+  notifyRuntime.lastAt = now;
+  notifyRuntime.lastText = text;
+  const safe = redactSensitive(text);
   try {
     await callPet(ctx, {
       method: 'POST',
       path: '/broadcast',
       query: { pet: DEFAULT_PET, surface: 'any' },
-      body: { text: clipNotify(text), duration: 9_000 },
+      body: { text: clipNotify(safe), duration: 9_000 },
       timeoutMs: 5_000,
     });
     notifyRuntime.sent += 1;
-    notifyRuntime.lastText = text;
-    notifyRuntime.lastAt = now;
     notifyRuntime.lastError = '';
     return true;
   } catch (err) {
@@ -1303,6 +1503,12 @@ async function pushBubble(ctx, text, { force = false } = {}) {
     return false;
   }
 }
+
+/** 通知里别带本机路径（P2-09）。 */
+const redactSensitive = (text) =>
+  String(text ?? '')
+    .replace(/[A-Za-z]:\\[^\s"'，。；）)]+/g, '…')
+    .replace(/\/(?:Users|home)\/[^\s"'，。；）)]+/g, '…');
 
 function notifyTextOf(event) {
   const type = event?.type;
@@ -1441,7 +1647,7 @@ export function apply(ctx) {
         },
         x: { type: 'number', description: '横向归一化位置 0=最左 1=最右（与 where 二选一，需和 y 同时给）' },
         y: { type: 'number', description: '纵向归一化位置 0=最上 1=最下（与 where 二选一，需和 x 同时给）' },
-        speed: { type: 'number', description: '移动速度，像素/秒，默认 420（慢悠悠），范围 120–900' },
+        speed: { type: 'number', description: '移动速度，像素/秒，默认 420；平台实际最快约 85px/s，设 40–85 会更慢' },
         pet: { type: 'string', description: '桌宠 id，默认 main（大肥鱼）。' },
         surface: {
           type: 'string',
@@ -1472,20 +1678,25 @@ export function apply(ctx) {
           },
           facing: { type: 'string' },
           fromEstimated: { type: 'boolean' },
+          verified: { type: 'boolean' },
           durationMs: { type: 'number' },
         },
-        required: ['ok', 'pet', 'from', 'to', 'facing', 'durationMs', 'fromEstimated'],
+        required: ['ok', 'pet', 'from', 'to', 'facing', 'durationMs', 'fromEstimated', 'verified'],
       },
       render: textRenderer(
         (v) =>
-          `已让 ${v.pet} ${v.fromEstimated ? '（起点按屏幕中心估算）' : ''}从 (${v.from.x.toFixed(2)}, ${v.from.y.toFixed(2)}) 走到 (${v.to.x.toFixed(2)}, ${v.to.y.toFixed(2)})，${v.durationMs}ms，面朝${v.facing === 'right' ? '右' : '左'}`,
+          `已让 ${v.pet} ${v.fromEstimated ? '（起点按屏幕中心估算）' : ''}从 (${v.from.x.toFixed(2)}, ${v.from.y.toFixed(2)}) 走到 (${v.to.x.toFixed(2)}, ${v.to.y.toFixed(2)})，${v.durationMs}ms，面朝${v.facing === 'right' ? '右' : '左'}${v.verified ? '（落点已回读）' : '（落点按目标估）'}`,
       ),
     },
-    isConcurrencySafe: () => true,
+    isConcurrencySafe: () => false,
     async execute(args) {
       const pet = petIdOf(args.pet);
       const surface = args.surface === undefined ? 'any' : String(args.surface);
       if (!SURFACES.includes(surface)) throw new Error(`pet_walk: surface 只能是 ${SURFACES.join(' / ')}`);
+      // 同一只宠物只保留最新的一条移动：旧任务发现 token 变了就退出，不再抢窗口
+      const token = Symbol('walk');
+      walkTokens.set(pet, token);
+      const stillMine = () => walkTokens.get(pet) === token;
 
       let target = null;
       if (args.where !== undefined) {
@@ -1515,28 +1726,55 @@ export function apply(ctx) {
 
       // 屏幕尺寸只用来估时长，不影响落点；本机 1920×1200
       const distPx = Math.hypot((target.x - from.x) * 1920, (target.y - from.y) * 1200);
-      const speed = Number.isFinite(Number(args.speed)) ? Math.min(900, Math.max(120, Number(args.speed))) : 260;
-      const durationMs = fromEstimated ? 2_500 : Math.min(8_000, Math.max(1200, Math.round((distPx / speed) * 1000)));
+      const speed = Number.isFinite(Number(args.speed)) ? Math.min(900, Math.max(40, Number(args.speed))) : 420;
+      // 平台实际最快约 PLATFORM_WALK_PX_S；设得更慢才生效，设得更快由平台上限决定
+      const effectiveSpeed = Math.min(speed, PLATFORM_WALK_PX_S);
+      const durationMs = fromEstimated ? 4_000 : Math.min(20_000, Math.max(1_500, Math.round((distPx * 1000) / effectiveSpeed)));
       const facing = target.x >= from.x ? 'right' : 'left';
 
-      // 1) 切走路动画（朝方向）；2) 直线补间移过去
-      await callPet(ctx, {
-        method: 'POST',
-        path: '/anim',
-        query: { pet, surface },
-        body: { name: WALK_ANIM, facing },
-      });
-      const res = await callPet(ctx, {
-        method: 'POST',
-        path: '/position',
-        query: { pet, surface },
-        body: { x: target.x, y: target.y, mode: 'line', duration: durationMs },
-      });
-      const to = {
+      // 顺序很关键：/anim 会打断尚未走完的 /position 补间（实测先 anim 后 position 只走约 59%），
+      // 所以先启动位置补间，再切走路动画。
+      // 分段补间：单段控制在 1.5 秒以内（短于动画一遍的时长），
+      // 这样 /anim 切动画时打断的是「已走完的那段」，下一段继续接力，实测单段 3 秒内都能走完。
+      const steps = Math.max(1, Math.ceil(durationMs / 1500));
+      const stepMs = Math.max(500, Math.round(durationMs / steps));
+      let res = null;
+      for (let i = 1; i <= steps; i++) {
+        if (!stillMine()) throw new Error('pet-link: 这条移动被新的移动取消了');
+        const px = from.x + (target.x - from.x) * (i / steps);
+        const py = from.y + (target.y - from.y) * (i / steps);
+        res = await callPet(ctx, {
+          method: 'POST',
+          path: '/position',
+          query: { pet, surface },
+          body: { x: px, y: py, mode: 'line', duration: stepMs },
+        });
+        if (!stillMine()) throw new Error('pet-link: 这条移动被新的移动取消了');
+        await callPet(ctx, {
+          method: 'POST',
+          path: '/anim',
+          query: { pet, surface },
+          body: { name: WALK_ANIM, facing },
+        });
+        // 最后一段也要等补间走完，否则工具会在窗口/角色还在路上时就报完成
+        await new Promise((r) => setTimeout(r, stepMs));
+      }
+      // 回读真实坐标；读不到就如实标 verified=false，不拿目标坐标冒充落点
+      let actual = null;
+      try {
+        const st = await callPet(ctx, { method: 'GET', path: '/state', query: { pet }, timeoutMs: 8_000 });
+        const d = st?.pets?.[pet]?.position?.data;
+        if (d && Number.isFinite(d.x) && Number.isFinite(d.y)) actual = { x: d.x, y: d.y };
+      } catch {
+        /* 读不到就按目标坐标报告，同时标明未核实 */
+      }
+      const to = actual ?? {
         x: Number.isFinite(res?.x) ? res.x : target.x,
         y: Number.isFinite(res?.y) ? res.y : target.y,
       };
-      return { ok: true, pet, from, to, facing, durationMs, fromEstimated };
+      const verified = actual !== null;
+      if (stillMine()) walkTokens.delete(pet);
+      return { ok: true, pet, from, to, facing, durationMs, fromEstimated, verified };
     },
   });
 
@@ -1682,6 +1920,7 @@ export function apply(ctx) {
     async execute(args) {
       const pet = petIdOf(args.pet);
       const hint = typeof args.hint === 'string' ? args.hint.trim().slice(0, 200) : '';
+      await screenshotGuard();
       const { said, imageBytes } = await lookAndTalk(ctx, pet, hint);
       return { ok: true, pet, said, imageBytes };
     },
@@ -1784,7 +2023,7 @@ export function apply(ctx) {
       }
       const { file, messages } = readChatMessages(pet);
       const trio = trioState();
-      const lastTs = Number.isFinite(args.sinceTs) ? Number(args.sinceTs) : trio.lastReadTs;
+      const lastTs = Number.isFinite(args.sinceTs) ? Number(args.sinceTs) : trio.inboxTs;
       const rows = messages
         .filter((m) => m && typeof m.content === 'string' && Number(m.ts ?? 0) > lastTs)
         .map((m) => ({
@@ -1795,11 +2034,11 @@ export function apply(ctx) {
       const unread = rows.length;
       if (action === 'mark' && messages.length) {
         const newest = messages[messages.length - 1];
-        saveTrio({ lastReadTs: Number(newest?.ts ?? Date.now()) });
+        saveTrio({ inboxTs: Number(newest?.ts ?? Date.now()) });
       }
       const shown = rows.slice(-limit);
       if (action === 'read' && shown.length) {
-        saveTrio({ lastReadTs: Math.max(trio.lastReadTs, shown[shown.length - 1].ts) });
+        saveTrio({ inboxTs: Math.max(trio.inboxTs, shown[shown.length - 1].ts) });
       }
       return { ok: true, file, total: messages.length, unread, messages: shown };
     },
@@ -2039,7 +2278,10 @@ export function apply(ctx) {
       }
       const eye = eyeState();
       const muted = eye.mutedUntil > Date.now();
-      const nextAt = eye.enabled && !muted ? Math.max(eye.lastEyeAt, eye.lastCheckAt) + eyeIntervalMs(eye, eye.lastState) : 0;
+      const base = Math.max(eye.lastEyeAt, eye.lastCheckAt);
+      const nextAt = eye.enabled && !muted
+        ? (base ? Math.max(base + eyeIntervalMs(eye, eye.lastState), eye.lastCheckAt + EYE_RETRY_MS) : Date.now())
+        : 0;
       return {
         ok: true,
         enabled: eye.enabled,
