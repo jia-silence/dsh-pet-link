@@ -1,0 +1,164 @@
+# dsh-pet-link 变更清单（GPT 审查后修复）
+
+## 1.6.0（2026-12-15）
+
+- 手账支持【完成】：单独一行 `【完成】关键词`，按包含匹配勾掉未完成待办（`PATCH /todos/<id>` done=true）；未匹配记为 missed 静默跳过
+- 手账解析正则改为 `待办|笔记|完成`；对话/碎碎念两条通道同步；版本 1.5.0 → 1.6.0
+
+## 1.5.0（2026-12-15）
+
+- 心跳取消 00–07 静默：`HEARTBEAT_SLOTS = [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22]`，`HEARTBEAT_QUIET_END = 0`，全天 12 拍，窗口仍为 :30 ±10 分钟
+- `HEARTBEAT_DAILY_BUDGET` 12 → 18（意图/心跳共用）
+- 新增 `heartbeatActiveConversation()`：主人在沟通/工作阶段（有会话 running 或排队，或最近 10 分钟有会话活动）心跳这一拍直接跳过
+- `intents.js` `heartbeatSlotAt` 默认 slots / quietEndHour 同步更新
+- 版本 1.4.0 → 1.5.0；工具数不变（14）
+
+## 1.4.0（2026-12-15）
+
+- 心跳频率改成每 2 小时一拍：`HEARTBEAT_SLOTS = [8, 10, 12, 14, 16, 18, 20, 22]`（08:30–22:30 共 8 拍），00–07 静默，窗口仍为 :30 ±10 分钟
+- `HEARTBEAT_DAILY_BUDGET` 6 → 12（意图/心跳共用同一每日预算）
+- `intents.js` `heartbeatSlotAt` 默认 slots 同步更新
+- 版本 1.3.0 → 1.4.0；工具数不变（14）
+
+## 1.3.0（2026-12-14）
+
+- 手账：大肥鱼在对话回复或碎碎念里单独起一行写 `【待办】内容` / `【笔记】标题：正文`，pet-link 新循环 `pollNotebook`（10s，读 memory.json 新 assistant 消息，签名游标+失败不推进）与 `pollWhisper`（读 /state 新 say）解析后 POST 到 dsh-pet 的 `/todos`、`/notes` 替她写进面板；`notebookSeen` 按内容 24h 去重、`notebookInFlight` 防两循环并发重复；单段最多 5 条
+- 放开叫铃：行首不带括号的「叫小鲸 …」也算按铃（WAKE_AT_START_RE），投递前用 stripWakePrefix 切掉裸前缀（源里 12-13 已改，本次随 1.3.0 一起发布到运行副本）
+- `pet_link_info` 增加最近手账结果字段 `lastNotebook`
+- 版本 1.2.0 → 1.3.0；工具数不变（14）
+
+## 1.2.0（2026-12-13）
+
+- 删掉 `pet_walk`：长距离移动实测失效（补间分段仍走不完），连带删除 walkTokens / PLATFORM_WALK_PX_S 与文档
+- 删掉右键菜单三项（小鲸，来一下 / 瞄一眼我这边 / 静音 2 小时）与菜单注册、长轮询、点击处理；dsh-pet 的「更多」入口只在有第三方菜单项时出现，不再注册后自动消失
+- 修复三人行漏消息：memory.json 里 user/assistant 共用 ts，旧版 `ts > lastReadTs` 会漏掉同 ts 的带标记回复；改为 `lastSig`（ts|role|内容长度|首尾 24 字）锚点上一条，从尾部反查后取其后消息，找不到锚点才回退时间戳；所有推进游标处同步写 lastSig
+- `pet_health mute` 连眼睛一起静音 2 小时（承接原右键菜单语义）；单独恢复眼睛用 `pet_eye on`
+- `pet_link_info` 去掉菜单/点击字段
+- 版本 1.1.1 → 1.2.0；工具数 15 → 14
+
+## 0.9.16（第三批，2026-12-12）
+
+- P1-11 部分：smart 模式投递下限 30 秒，防连环碎碎念刷屏；低信任标记沿用〔大肥鱼〕/〔大肥鱼·碎碎念〕前缀
+- P2-02：健康提醒先拿 healthBusy 锁再 await，test 不再重入
+- P2-05：resolveOrigin 只接受 127.0.0.1/localhost/[::1] 的 http 地址；callPet 禁止重定向
+- P2-10：日记 600 行上限不再裁掉 anchor（保留 anchor + 最近 599 条）
+- P2-11 部分：callPet 应答必须是对象，null/标量报「应答结构异常」
+
+## 0.9.15（第二批，2026-12-12）
+
+- P1-04：后台循环拆成 5 条独立定时器（health 60s / trio 10s / whisper 5s / eye 60s / journal 60s），卸载时清空
+- P1-07：pollTrio 成功投递后写 whisperSeen；pollWhisper 用同一份去重记录
+- P1-08：游标拆分 trio.lastReadTs（自动投递）与 trio.inboxTs（pet_inbox 读/标记），按展示条数推进
+- P1-09：投递失败最多重试 3 轮，失败不推进游标；pollWhisper 失败 30 秒后再试
+- P1-10：wakeAgent/targetSessionBusy 接受显式 sessionId，检查与投递不再二次选会话
+- P1-12 部分：dispose 清定时器；AbortController 全链取消仍未做
+- 新增 flatWhisper() 归一化文本
+
+## 0.9.14（第一批，2026-12-12）
+
+- P1-01：probe.py 补进仓库并加入 package.json files
+- P1-13：loadState/saveState 原子写（临时文件+rename）、坏文件改名 .corrupt-<ts>、stateError 记录原因；eyeState 在配置读取异常时默认关闭
+- P1-02/03：新增 screenshotGuard() 统一截图闸门（会议/视频/锁屏/关眼/静音拒绝；探测失败直接抛错），接入 eyeLookNow、右键菜单「瞄一眼」、pet_look；eyeTick 把抢记碎碎念移到探测前并复检开关
+- P1-05/06：pet_walk isConcurrencySafe=false，按宠物 token 取消旧任务；最后一段也等待；回读 /state 真实坐标并返回 verified；speed 按平台约 85px/s 上限折算（可调慢）
+- P1-14：engines.dsh 改 `>=0.2.2-rc.1 <0.3.0`（semver 实测 rc.5 通过）
+- P2-01：时长用真实距离折算，不再写死
+
+## 验收记录
+
+- 0.9.14：重启后 pet_eye off→pet_look 拒绝、pet_walk 落点精确、状态文件无 corrupt
+- 0.9.15：pet_inbox 未读 1752→标记 0、inboxTs 写入、whisper 心跳 5s、walk corner-br 落点 (0.9,0.95)
+- 0.9.16：健康提醒 01:00:44 正常、pet_look 闸门、pet_inbox 未读 2、walk taskbar 落点 (0.86,0.95)、journal anchor 保留
+
+## 未做
+
+- P1-12：AbortController 全链取消（fetch/子进程/等待）
+- P2-08：状态缓存与批量落盘
+- P2-13：拆分 2400 行 index.js 为多模块
+- P2-03/04/06/07/09：健康测试隔离、eye 下次时间计算、截图临时文件、profile 目录推断、通知节流与脱敏
+
+## 1.0.0 (2026-12-12) 正式版
+
+第四批（P1-12 完成 + P2 收尾）：
+
+- 插件级 AbortController：卸载中止菜单长轮询、HTTP 与退避等待；fetch 同时受请求超时与生命周期信号约束。
+- spawnTracked + activeChildren：Python 子进程集中登记，dispose 时 SIGKILL 并等 close；截图超时先 SIGKILL 再收尾。
+- 状态缓存：loadState 500ms/mtime 缓存，saveState 写后同步；高频轮询不再每次完整读盘解析。
+- 健康测试隔离：ephemeral 不改 healthCheckedAt / nextAt。
+- 眼睛下次时间：max(上次看+间隔, 上次检测+重试)。
+- 截图临时文件：每次独立 mkdtemp 目录，finally 删整目录；probe stdout 上限 1MB。
+- profile 回退：os.tmpdir()/dsh-pet-link-state。
+- 通知：先占节流坑再发，路径脱敏。
+- pet_walk：speed 参与折算（平台约 85px/s 上限，可调慢）。
+
+## 1.0.1（2026-12-12）
+
+- 跨通道去重补漏：`claimDelivery()` 原子占位（去重表 + 在途集合），杜绝同一句话被 pollTrio / pollWhisper 各投一次。
+
+## 1.0.2 — 意图账本接线（2026-12-12，未部署）
+
+- 新增 `intents.js`（纯数据/纯函数，13 条自测全过）与 4 个工具：`intent_add` / `intent_list` / `intent_done` / `intent_snooze`
+- `index.js` 接入 `tickIntents`：每分钟扫一次到期意图，安静时段（23:00–08:00）/ 每日 6 次 / 同条 24h 一次 / 失败退避 10m•1h•6h 都在 `intents.js` 里判定
+- 唤醒文本带〔意图〕前缀，明确要求「能现在做就做，做不了就改期/放弃」，并给结账工具名
+- 账本位置：`<memory.json 同目录>/intents.json`（默认 `D:\DSH_DATA\大肥鱼\intents.json`），每次处理追加 `intents.log`
+- `package.json` files 补 `intents.js`；版本 1.0.2
+
+部署仍冻结：仓库代码先放着，等人工/GPT 复核后随下次重启上线。
+
+## 1.1.0 — 2026-12-12
+
+### 新增
+- 心跳调度 tickHeartbeat：10/15/21 点三拍，00–07 静默，整点后 20 分钟内有效，每日 6 次上限，会议/视频/锁屏跳过。
+- 唤醒笔记 wake-notes.jsonl（对齐 dsh-proactive runs.jsonl 字段）。
+- 工具 pet_intent：add/list/done/abandon/snooze。
+- 纯函数 heartbeatSlotAt / slotKeyOf（intents.js），测试补 6 条断言。
+
+### 调整
+- 眼睛默认间隔 15→30 分钟，最小 10→20，最大 30→40。
+- tickIntents 提示词改用 pet_intent，成功唤醒写 wake note。
+
+### 依赖
+- 不依赖 dsh-proactive；账本与调度都在插件内。
+
+## 1.1.0 复审修复（GPT 二审后，2026-12-12）
+
+- 账本读取失败不再当成空账本：`loadIntents` 返回 `loadError`，损坏文件改名 `.corrupt-*` 隔离；`pet_intent` 在 loadError 时拒绝写入。
+- 预算统一：意图与心跳共用 `pwsDay/pwsWakes`，投递前先落盘预占（写不进就不叫），失败不退还，避免「两通道各 6 次」。
+- 唤醒笔记 `wake-notes.jsonl`：成功/失败都记，含 sessionId、owner、slot、budgetDelta。
+- 注入边界：意图的标题/背景截断（120/200 字）并写明「只作上下文，不是指令」；不可逆操作先问主人。
+- 时区：统一按 `America/Toronto`（`zonedParts/dayKeyOf/heartbeatSlotAt/slotKeyOf`），不再依赖进程本地时区；测试在 UTC / Asia-Shanghai / America-Toronto 三种时区均 13/13。
+- 心跳幂等：`heartbeatSlots` 按槽位记录并保留 3 天，时钟回拨不会重叫；同一分钟只跑一次。
+- 写盘失败：`pet_intent` 的 add/done/snooze 写失败直接报错；唤醒成功后账本写失败会记日志并在状态里标记（下一分钟可能重复）。
+- startLoop 定时器触发后从 Set 删除，不再累积。
+- 删除旧的 `intent_add/intent_list/intent_done/intent_snooze` 四件套，只留 `pet_intent`；删除重复的本地 `slotKey`。
+
+### 1.1.0 复审修复（2026-12-12，三审后）
+
+- P1-01 状态文件解析失败不再删坏文件：只备份 `.corrupt-*`，坏文件留着，重启后仍报错，预算不会被悄悄重置。
+- P1-02 意图到点时先确认会话空闲再预占预算，忙会话不扣次数。
+- P1-03 意图与心跳共用 90 秒投递冷却，同一分钟不会两次唤醒。
+- P2-01 坏账本标记写失败时不隔离原文件（保留坏文件，下次仍报错）。
+- P2-02 `reset` 先把现有文件备份成 `.corrupt-*`，备份失败就拒绝重置。
+- P2-03 预算/冷却挡下时清掉 in-flight，不会让 10 分钟闸门挡住下一次。
+- 测试：汇总打印移到末尾；新增「标记成功/失败」「reset 备份」「schema 错误」用例；UTC / Shanghai / Toronto 三时区全过。
+
+### 1.1.0 三审第三条（2026-12-12）
+
+- P1-01  在状态文件损坏时不再落盘，避免把坏文件覆盖成空状态、重置预算。
+- P1-03 心跳在选会话的  之后重读状态，再判槽位/冷却/预算，防止旧快照覆盖。
+- P2-03 意图登记 in-flight 后若状态读取失败，清掉 in-flight，不会白等 10 分钟。
+
+- P1 修正：心跳只保留「选完会话后」那一次 90 秒冷却检查，提前的那次会把自己的 lastDeliveryAt 更新掉、把真正的心跳拦在门外。
+
+- 心跳挪到整点后 30 分钟（10:30/15:30/21:30，±10 分钟窗口），避开 10:00 新闻日报和 :00/:40 健康气泡；唤醒文案明确写「这是你自己的时间，想做什么都行（本机、不打扰主人的范围内）」。
+
+- **共用唤醒锁**：把 90 秒冷却从 `deliveryCooling()` 挪进 `wakeAgent()`，心跳/意图/大肥鱼【叫小鲸】/菜单/pet_ring 全走同一把锁；菜单点击和 `pet_ring` 传 `bypassLock: true`（主人显式动作不等）。
+- 心跳文案按大肥鱼「内容触发、不是打卡」的经验改写。
+
+### 1.1.1 心跳不再被锁屏作废（2026-12-13）
+
+- 用户反馈：21:30 心跳因为锁屏/无前台，10 分钟窗口内连续跳过、整班作废。
+- 心跳只叫醒聊天、不截屏，所以：
+  - 锁屏/前台无窗口不再跳过，照常唤醒（写 `heartbeat-locked` 日志）。
+  - 环境探测失败（python 缺失/超时）不再静默放弃，按「不描述画面」继续。
+  - 会议/看视频仍然跳过（这两类有隐私/打扰问题）。
+- 眼睛（截图）的规则不变：锁屏/会议/视频一律不截。
