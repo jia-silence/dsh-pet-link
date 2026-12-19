@@ -1,5 +1,25 @@
 # dsh-pet-link 变更清单（GPT 审查后修复）
 
+## 1.9.0（2026-12-18）
+
+- 大肥鱼的眼睛 `pet_eye` 与小鲸心跳同拍：不再按分钟间隔，固定心跳五拍 00:30 / 08:30 / 12:30 / 16:30 / 20:30（America/Toronto，±10 分钟窗口，与 dsh-whale-pulse 的 HEARTBEAT_SLOTS / HEARTBEAT_MINUTE / HEARTBEAT_WINDOW_MIN 一致），每拍最多看一眼（`state.eye.lastSlotKey` 去重）
+- 去掉学习/工作间隔翻倍与 `pet_eye interval` 参数；会议/视频/锁屏跳过保留
+- 版本 1.8.0 → 1.9.0
+
+## 1.8.0（2026-12-17）
+
+- 新增「主动敲门」：pet-link 每 60 秒轮询一次，到点（默认 45 分钟一次，两次敲醒之间至少隔 20 分钟）就用宿主的 `llm` 服务（当前默认模型，system=大肥鱼人设，temperature 1，单轮无工具）生成一次带上下文的「要不要主动找小鲸」判断（有会话在跑也照常判断，投递走 `wakeAgent` 的共用冷却）
+- 上下文：当前时间（America/Toronto）、大肥鱼最近 8 条日记（journal.jsonl）、最近 6 条对话（memory.json）、未完成待办（todos.json）、笔记标题（notes.json）、未结意图（intents.json，xiaojing）、小鲸最近 5 个会话标题/时间（sessionController.list）
+- 输出约定：第一行行首带【叫小鲸】就 `wakeAgent(ctx, '〔大肥鱼〕'+正文)` 投进会话并记一条日记；只回「不敲」则只记状态；生成/投递失败 5 分钟后重试；首次启动只锚定 lastCheckAt 不生成
+- 状态文件增加 `knock:{lastCheckAt,lastWakeAt,lastResult}`；`pet_link_info` 增加 `lastKnock` 字段；运行状态 `runtime.lastKnock`
+- 版本 1.7.0 → 1.8.0；工具数不变（13）
+
+## 1.7.0（2026-12-16）
+
+- 拆分：`pet_look` 工具与心跳循环（tickHeartbeat / heartbeatActiveConversation / 心跳计时器）迁到新插件 `dsh-whale-pulse`（小鲸心跳）
+- 保留：`pet_intent` 意图账本及其每日预算计数（HEARTBEAT_DAILY_BUDGET）与唤醒笔记
+- 版本 1.6.0 → 1.7.0；工具数 14 → 13
+
 ## 1.6.0（2026-12-15）
 
 - 手账支持【完成】：单独一行 `【完成】关键词`，按包含匹配勾掉未完成待办（`PATCH /todos/<id>` done=true）；未匹配记为 missed 静默跳过

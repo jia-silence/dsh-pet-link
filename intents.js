@@ -322,21 +322,6 @@ export function appendLog(filePath, entry) {
   }
 }
 
-/** 心跳槽位判定（纯函数）：整点后 30±10 分钟内、命中 slots 才返回 'HH'（quietEndHour=0 即全天不静默）。 */
-export function heartbeatSlotAt(now, slots = [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22], quietEndHour = 0, minute = 30, window = 10, tz = DEFAULT_TZ) {
-  const p = zonedParts(now, tz);
-  if (p.hour < quietEndHour) return null;
-  if (!Array.isArray(slots) || !slots.includes(p.hour)) return null;
-  if (Math.abs(p.minute - minute) > window) return null;
-  return String(p.hour).padStart(2, '0');
-}
-
-/** 'YYYY-MM-DD HH'，用于「这一拍叫过了」的幂等键。 */
-export function slotKeyOf(now, tz = DEFAULT_TZ) {
-  const p = zonedParts(now, tz);
-  return `${p.year}-${String(p.month).padStart(2, '0')}-${String(p.day).padStart(2, '0')} ${String(p.hour).padStart(2, '0')}`;
-}
-
 /** 'YYYY-MM-DD'（指定时区），每日预算/跨天用。 */
 export function dayKeyOf(now, tz = DEFAULT_TZ) {
   const p = zonedParts(now, tz);

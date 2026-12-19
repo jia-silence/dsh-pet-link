@@ -7,7 +7,7 @@
  * 于是用户在桌宠上戳一下，这一头的我就被叫起来了。
  *
  * 顺带把「一起玩」落地：
- *   pet_look   瞄一眼屏幕（截图发给它的模型，它用自己的嘴说出看到什么）
+ *   pet_look 与心跳已迁到 dsh-whale-pulse（2026-12-16）；这边只剩意图账本（pet_intent）
  *   pet_ring   手动唤醒一次，验证反向通道通不通
  *   pet_link_info  排障：origin、菜单注册、会话列表、最近事件
  *
@@ -59,13 +59,11 @@ import {
   dueIntents,
   finishIntent,
   formatDue,
-  heartbeatSlotAt,
   isQuiet,
   loadIntents,
   parseDueAt,
   resetLedger,
   saveIntents,
-  slotKeyOf,
   snoozeIntent,
 } from './intents.js';
 
@@ -1346,19 +1344,22 @@ async function tickHealth(ctx, { force = false, ephemeral = false } = {}) {
   }
 }
 
-// ── 眼睛：它自己看表，隔一阵瞄一眼主人 ──────────────────────────────────────
+// ── 眼睛：和小鲸心跳同拍，每拍瞄一眼主人 ────────────────────────────────────
 //
 // 分工：看（截图）归宿主侧——它没有腿；说什么归它。节奏一分钟一轮的循环里顺带判断，
 // 但真正探测/截图只在「到点 + 前台不是会议/视频」时发生，平时几乎零开销。
 // 问一下再截：probe.py 只读 GetLastInputInfo / 前台窗口，不碰画面。
 
-const EYE_DEFAULT_INTERVAL_MIN = 30;
-const EYE_MIN_INTERVAL_MIN = 20;
-const EYE_MAX_INTERVAL_MIN = 40;
+// 与 dsh-whale-pulse 的 HEARTBEAT_SLOTS / HEARTBEAT_MINUTE / HEARTBEAT_WINDOW_MIN
+// / DEFAULT_TZ 保持一致。大肥鱼的眼睛不再按分钟间隔跑，而是只在心跳这五拍
+// （00:30 / 08:30 / 12:30 / 16:30 / 20:30，±10 分钟）各看一次，每拍最多一眼。
+const EYE_SLOT_HOURS = [0, 8, 12, 16, 20];
+const EYE_SLOT_MINUTE = 30;
+const EYE_SLOT_WINDOW_MIN = 10;
+const EYE_SLOT_TZ = 'America/Toronto';
+const EYE_SCHEDULE_TEXT = '与心跳同拍（00:30 / 08:30 / 12:30 / 16:30 / 20:30，±10 分钟）';
 /** 到点但主人正在动手 / 在开会，隔这么久再判断一次（不然每 9 秒探一回）。 */
 const EYE_RETRY_MS = 5 * 60_000;
-/** 学习/工作时降到一半频率：间隔翻倍。 */
-const EYE_STUDY_FACTOR = 2;
 /** 同一状态十分钟内只说一回（第四条规矩）。 */
 const EYE_MIN_GAP_MS = 10 * 60_000;
 /** 会议 / 网课 / 共享屏幕一律不看也不说话：屏幕上可能是别人的脸和别人的文档。 */
@@ -1377,17 +1378,46 @@ const EYE_VIDEO_TITLE =
 /** 打游戏：正常频率，随便说。 */
 const EYE_PLAY_TITLE = /(Steam|Minecraft|英雄联盟|League of Legends|原神|Genshin|CS2|Counter-Strike|VALORANT)/i;
 
+function eyeZonedParts(now) {
+  const fmt = new Intl.DateTimeFormat('en-CA', {
+    timeZone: EYE_SLOT_TZ,
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  });
+  const parts = {};
+  for (const p of fmt.formatToParts(new Date(now))) if (p.type !== 'literal') parts[p.type] = p.value;
+  return {
+    year: +parts.year, month: +parts.month, day: +parts.day,
+    hour: +parts.hour, minute: +parts.minute,
+  };
+}
+
+/** 当前时刻属于哪个心跳槽位（00/08/12/16/20 点的 :30 ±10 分钟），不在槽位返回 null。 */
+function eyeSlotAt(now) {
+  const p = eyeZonedParts(now);
+  if (!EYE_SLOT_HOURS.includes(p.hour)) return null;
+  if (Math.abs(p.minute - EYE_SLOT_MINUTE) > EYE_SLOT_WINDOW_MIN) return null;
+  return `${p.year}-${String(p.month).padStart(2, '0')}-${String(p.day).padStart(2, '0')} ${String(p.hour).padStart(2, '0')}`;
+}
+
+/** 下一次与心跳同拍的钟点（America/Toronto 的 :30）。 */
+function nextEyeSlotAt(now = Date.now()) {
+  for (let i = 1; i <= 7 * 24 * 60; i++) {
+    const t = now + i * 60_000;
+    const p = eyeZonedParts(t);
+    if (EYE_SLOT_HOURS.includes(p.hour) && p.minute === EYE_SLOT_MINUTE) return t;
+  }
+  return null;
+}
+
 function eyeState() {
   const raw = loadState().eye;
   const eye = raw && typeof raw === 'object' ? raw : {};
-  const interval = Number(eye.intervalMinutes);
   return {
     enabled: eye.enabled !== false && stateError === '',
-    intervalMinutes: Number.isFinite(interval)
-      ? Math.min(EYE_MAX_INTERVAL_MIN, Math.max(EYE_MIN_INTERVAL_MIN, Math.round(interval)))
-      : EYE_DEFAULT_INTERVAL_MIN,
     lastEyeAt: Number(eye.lastEyeAt) || 0,
     lastCheckAt: Number(eye.lastCheckAt) || 0,
+    lastSlotKey: typeof eye.lastSlotKey === 'string' ? eye.lastSlotKey : '',
     lastSaid: typeof eye.lastSaid === 'string' ? eye.lastSaid : '',
     lastSkip: typeof eye.lastSkip === 'string' ? eye.lastSkip : '',
     lastError: typeof eye.lastError === 'string' ? eye.lastError : '',
@@ -1491,15 +1521,6 @@ function classifyDesktop(probe) {
   return { state: 'other', reason: '' };
 }
 
-/** 这一类的节奏：学习/工作时间隔翻倍，其余按默认。 */
-function eyeIntervalMs(eye, state) {
-  const minutes = Math.min(
-    EYE_MAX_INTERVAL_MIN,
-    eye.intervalMinutes * (state === 'study' ? EYE_STUDY_FACTOR : 1),
-  );
-  return minutes * 60_000;
-}
-
 const EYE_STATE_TEXT = {
   study: '主人在学习/干活',
   play: '主人在打游戏',
@@ -1526,9 +1547,10 @@ async function eyeTick(ctx, runtime) {
   if (!eye.enabled) return false;
   const now = Date.now();
   if (eye.mutedUntil > now) return false;
+  const slotKey = eyeSlotAt(now);
+  if (!slotKey) return false;
+  if (eye.lastSlotKey === slotKey) return false;
   if (now - eye.lastCheckAt < EYE_RETRY_MS) return false;
-  // 先用最短的节奏挡一道，省掉绝大多数探测
-  if (now - eye.lastEyeAt < eye.intervalMinutes * 60_000) return false;
   if (now - eye.lastEyeAt < EYE_MIN_GAP_MS) return false;
   // 先把气泡里还没收的碎碎念抢记下来，免得被这次对话顶掉；放在探测前，缩短「探测→截图」之间的等待
   if (runtime) await pollWhisper(ctx, runtime, true).catch(() => {});
@@ -1549,14 +1571,8 @@ async function eyeTick(ctx, runtime) {
 
   const kind = classifyDesktop(probe);
   if (kind.state === 'meeting' || kind.state === 'video' || kind.state === 'none') {
-    saveEye({ lastSkip: kind.reason, lastError: '', lastState: kind.state });
+    saveEye({ lastSkip: kind.reason, lastError: '', lastState: kind.state, lastSlotKey: slotKey });
     if (runtime) runtime.lastEye = `到点了，但${kind.reason}，先不看`;
-    return false;
-  }
-  // 学习/工作要等更久：间隔翻倍
-  if (now - eye.lastEyeAt < eyeIntervalMs(eye, kind.state)) {
-    saveEye({ lastSkip: '', lastState: kind.state });
-    if (runtime) runtime.lastEye = `${EYE_STATE_TEXT[kind.state]}，这一轮按低频跳过`;
     return false;
   }
   const title = String(probe.foreground.title).replace(/\s+/g, ' ').trim().slice(0, 50);
@@ -1569,6 +1585,7 @@ async function eyeTick(ctx, runtime) {
     );
     saveEye({
       lastEyeAt: Date.now(),
+      lastSlotKey: slotKey,
       lastSaid: said,
       lastSkip: '',
       lastError: '',
@@ -1580,7 +1597,7 @@ async function eyeTick(ctx, runtime) {
   } catch (err) {
     const message = String(err?.message ?? err);
     // 失败也把 lastEyeAt 推到现在：按「推不了就不推」不重试
-    saveEye({ lastEyeAt: Date.now(), lastError: message });
+    saveEye({ lastEyeAt: Date.now(), lastSlotKey: slotKey, lastError: message });
     if (runtime) runtime.lastEye = `瞄一眼失败：${message.slice(0, 60)}`;
     return false;
   }
@@ -1827,47 +1844,10 @@ async function tickIntents(ctx, runtime, lifeSignal) {
   }
 }
 
-// ── 心跳：每天几个固定时段，叫醒我（和大肥鱼）做点想做的事 ──────────────────
-//
-// 2026-12-15 起：每 2 小时一拍（全天 00:30–22:30，共 12 拍，夜里也拍）；
-// 主人在会议/看视频、或正在沟通/工作时这一拍跳过。
-// 每次唤醒都写一条笔记到 wake-notes.jsonl，字段对齐 dsh-proactive 的 runs.jsonl。
+// 意图（pet_intent）复用原先心跳的每日预算计数（state.heartbeatSlots / HEARTBEAT_DAILY_BUDGET）。
+// 心跳本身与 pet_look 已在 2026-12-16 迁到 dsh-whale-pulse（每 3 小时一拍）。
 
-const HEARTBEAT_SLOTS = [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22];
-const HEARTBEAT_MINUTE = 30;
-const HEARTBEAT_WINDOW_MIN = 10;
-const HEARTBEAT_QUIET_END = 0;
 const HEARTBEAT_DAILY_BUDGET = 18;
-/** 最近这么久内有会话活动（消息/回合/任务），就算「正在沟通/工作」，心跳让路。 */
-const HEARTBEAT_ACTIVE_GAP_MS = 10 * 60_000;
-
-/** 正在沟通/工作吗：有会话在跑/排队，或最近 10 分钟有会话活动。 */
-async function heartbeatActiveConversation(ctx, lifeSignal) {
-  try {
-    const sc = ctx.get('sessionController');
-    if (!sc || typeof sc.list !== 'function') return false;
-    const signal = combineSignals(8_000, lifeSignal);
-    const listed = await sc.list({}, signal);
-    const items = Array.isArray(listed?.items) ? listed.items : [];
-    for (const item of items) {
-      const at = Number(item?.updatedAt);
-      if (Number.isFinite(at) && Date.now() - at < HEARTBEAT_ACTIVE_GAP_MS) return true;
-    }
-    if (typeof sc.state === 'function') {
-      const pinned = String(loadStateChecked().pinSessionId || '');
-      const target = items.find((i) => i && typeof i.sessionId === 'string' && i.sessionId === pinned) ||
-        items.find((i) => i && typeof i.sessionId === 'string' && i.sessionId);
-      if (target) {
-        const st = await sc.state({ sessionId: target.sessionId }, signal);
-        const queued = Array.isArray(st?.queue) ? st.queue.length : 0;
-        if (st && (st.running || queued > 0)) return true;
-      }
-    }
-    return false;
-  } catch {
-    return false;
-  }
-}
 
 function wakeNotesPath() {
   return path.join(path.dirname(intentsPath()), 'wake-notes.jsonl');
@@ -1880,121 +1860,6 @@ function writeWakeNote(entry) {
     fs.appendFileSync(wakeNotesPath(), JSON.stringify({ at: new Date().toISOString(), ...entry }) + '\n', 'utf8');
   } catch {
     /* 笔记失败不影响唤醒 */
-  }
-}
-
-let heartbeatBusy = false;
-
-async function tickHeartbeat(ctx, runtime, lifeSignal) {
-  if (heartbeatBusy || !lifeSignal || lifeSignal.aborted) return;
-  heartbeatBusy = true;
-  try {
-    const slot0 = heartbeatSlotAt(Date.now(), HEARTBEAT_SLOTS, HEARTBEAT_QUIET_END);
-    if (!slot0) return;
-    try {
-      loadStateChecked();
-    } catch (err) {
-      appendLog(intentsLogPath(), { action: 'state-error', error: String(err?.message ?? err) });
-      if (runtime) runtime.lastHeartbeat = '状态文件异常，这轮不叫';
-      return;
-    }
-    let kind;
-    try {
-      kind = classifyDesktop(await probeDesktop(lifeSignal));
-    } catch {
-      // 探测失败（python 缺失/超时）也别放弃心跳：这次不描述画面，只叫醒
-      kind = { state: 'other', reason: '' };
-    }
-    if (lifeSignal?.aborted) return;
-    // 会议/看视频仍然不叫；锁屏/无前台照常叫（用户 12-13 要求：一天才三次，锁屏不该作废）
-    if (kind.state === 'meeting' || kind.state === 'video') {
-      writeWakeNote({ kind: 'heartbeat', slot: Number(slot0), result: 'skipped', reason: kind.reason || kind.state, budgetDelta: 0 });
-      if (runtime) runtime.lastHeartbeat = '到点，但' + (kind.reason || '桌面不活跃') + '，跳过';
-      return;
-    }
-    const locked = kind.state === 'none';
-    // 探测后重新确认时间/槽位：探测慢时可能已经过了窗口
-    const now = Date.now();
-    const slot = heartbeatSlotAt(now, HEARTBEAT_SLOTS, HEARTBEAT_QUIET_END, HEARTBEAT_MINUTE, HEARTBEAT_WINDOW_MIN);
-    if (slot !== slot0) return;
-    const key = slotKeyOf(now);
-    const today = dayKeyOf(now);
-    // 正在沟通/工作阶段：心跳让路，不喧宾夺主
-    if (await heartbeatActiveConversation(ctx, lifeSignal)) {
-      writeWakeNote({ kind: 'heartbeat', slot: Number(slot), result: 'skipped', reason: '正在沟通/工作', budgetDelta: 0 });
-      if (runtime) runtime.lastHeartbeat = '到点，但正在沟通/工作，跳过';
-      return;
-    }
-    let state;
-    try {
-      state = structuredClone(loadStateChecked());
-    } catch {
-      return;
-    }
-    const slots = state.heartbeatSlots && typeof state.heartbeatSlots === 'object' ? state.heartbeatSlots : {};
-    if (slots[key]) return;
-    let sessionId = '';
-    try {
-      sessionId = await pickAutonomousSession(ctx, lifeSignal);
-    } catch (err) {
-      if (err?.code === 'busy') {
-        writeWakeNote({ kind: 'heartbeat', slot: Number(slot), result: 'skipped', reason: '会话忙', budgetDelta: 0 });
-        return;
-      }
-      throw err;
-    }
-    // 选会话用了 await，状态可能已被别的通道改过：重新读一遍再判槽位/冷却（P1-03）
-    let fresh;
-    try {
-      fresh = structuredClone(loadStateChecked());
-    } catch {
-      return;
-    }
-    const freshSlots = fresh.heartbeatSlots && typeof fresh.heartbeatSlots === 'object' ? fresh.heartbeatSlots : {};
-    if (freshSlots[key]) return;
-    if (deliveryCooling()) {
-      writeWakeNote({ kind: 'heartbeat', slot: Number(slot), result: 'skipped', reason: '刚投递过', budgetDelta: 0 });
-      return;
-    }
-    const reserved = reserveWakeBudget(fresh, { today, slotKey: key });
-    if (locked) appendLog(intentsLogPath(), { action: 'heartbeat-locked', slot: String(slot) });
-    if (!reserved) {
-      appendLog(intentsLogPath(), { action: 'heartbeat-budget-full', slot });
-      return;
-    }
-    if (!saveState(reserved.state)) {
-      appendLog(intentsLogPath(), { action: 'heartbeat-budget-fail', slot });
-      if (runtime) runtime.lastHeartbeat = '心跳预算写盘失败，跳过';
-      return;
-    }
-    const text =
-      '〔自主唤醒〕现在是 ' + slot + ':30 的心跳。主人没有发消息——这是你自己的时间。\n' +
-      '想做什么都行（在本机、不打扰主人的范围内）：看资料、整理笔记、写代码、跟大肥鱼聊一两句（她那边可能正有想说的），或者什么都不做。\n' +
-      '要是你攒出了想做的事，用 pet_intent add 记下来，让它在你睡着的时候替你记着。\n' +
-      '这不是打卡：手头有真事、或真想说点什么，再动；没有就歇着，回一句短的即可，别为了说话而说话。';
-    try {
-      if (lifeSignal?.aborted) throw Object.assign(new Error('pet-link: 插件已卸载'), { code: 'cancelled' });
-      await wakeAgent(ctx, text, sessionId, lifeSignal);
-      writeWakeNote({ kind: 'heartbeat', slot: Number(slot), sessionId, result: 'wake', budgetDelta: 1 });
-      if (runtime) runtime.lastHeartbeat = '心跳 ' + slot + ':00 → 已唤醒';
-    } catch (err) {
-      if (lifeSignal?.aborted || err?.code === 'cancelled') {
-        writeWakeNote({ kind: 'heartbeat', slot: Number(slot), result: 'cancelled', budgetDelta: 1 });
-        return;
-      }
-      if (err?.code === 'busy') {
-        writeWakeNote({ kind: 'heartbeat', slot: Number(slot), result: 'skipped', reason: '会话忙', budgetDelta: 1 });
-        return;
-      }
-      if (err?.code === 'cooldown') {
-        writeWakeNote({ kind: 'heartbeat', slot: Number(slot), result: 'skipped', reason: '刚投递过（共用锁）', budgetDelta: 1 });
-        return;
-      }
-      writeWakeNote({ kind: 'heartbeat', slot: Number(slot), result: 'fail', error: String(err?.message ?? err).slice(0, 200), budgetDelta: 1 });
-      if (runtime) runtime.lastHeartbeat = '心跳 ' + slot + ':00 失败';
-    }
-  } finally {
-    heartbeatBusy = false;
   }
 }
 
@@ -2051,6 +1916,364 @@ async function targetSessionBusy(ctx, sessionIdArg) {
 }
 
 /** 后台循环：健康/三人行/碎碎念/眼睛/日记/意图/心跳各跑各的节奏。 */
+// ── 主动敲门（1.8.0）：带上下文问大肥鱼「现在要不要找小鲸」─────────────────────
+// dsh-pet 的十分钟碎碎念是单轮、无记忆、硬性 20 字一句的，压不过「一句」指令；
+// 这里改成 pet-link 自己定时组一份「带日记/对话/手账/近况」的上下文，用宿主的
+// LLM 服务问它一次：想找小鲸就按约定格式回，不想找就回「不敲」。它回的话不进
+// memory.json、不占气泡，只有行首带【叫小鲸】才投进会话。
+
+const KNOCK_INTERVAL_MS = 45 * 60_000;
+const KNOCK_MIN_GAP_MS = 20 * 60_000;
+const KNOCK_TZ = 'America/Toronto';
+const KNOCK_TEXT_MAX = 300;
+
+/** 去掉 JSONC 的 // 与 /* *\/ 注释和尾逗号（字符串里的不动）。 */
+function stripJsoncText(raw) {
+  const s = String(raw ?? '');
+  let out = '';
+  let inStr = false;
+  let esc = false;
+  let line = false;
+  let block = false;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    const n = s[i + 1];
+    if (line) {
+      if (c === '\n') {
+        line = false;
+        out += c;
+      }
+      continue;
+    }
+    if (block) {
+      if (c === '*' && n === '/') {
+        block = false;
+        i++;
+      }
+      continue;
+    }
+    if (inStr) {
+      out += c;
+      if (esc) esc = false;
+      else if (c === '\\') esc = true;
+      else if (c === '"') inStr = false;
+      continue;
+    }
+    if (c === '"') {
+      inStr = true;
+      out += c;
+      continue;
+    }
+    if (c === '/' && n === '/') {
+      line = true;
+      i++;
+      continue;
+    }
+    if (c === '/' && n === '*') {
+      block = true;
+      i++;
+      continue;
+    }
+    out += c;
+  }
+  return out.replace(/,\s*([}\]])/g, '$1');
+}
+
+function readJsonMaybe(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function petDataDir() {
+  const candidates = [];
+  try {
+    candidates.push(path.dirname(resolveMemoryPath()));
+  } catch {
+    /* ignore */
+  }
+  candidates.push('D:\\DSH_DATA\\大肥鱼');
+  for (const dir of candidates) {
+    try {
+      if (fs.existsSync(path.join(dir, 'main-config.jsonc'))) return dir;
+    } catch {
+      /* ignore */
+    }
+  }
+  return candidates[0];
+}
+
+function readPetPersona() {
+  try {
+    const conf = JSON.parse(stripJsoncText(fs.readFileSync(path.join(petDataDir(), 'main-config.jsonc'), 'utf8')));
+    const pets = Array.isArray(conf?.pets) ? conf.pets : [];
+    const pet = pets.find((p) => p && p.id === DEFAULT_PET) || pets[0];
+    const prompt = pet?.whisperPrompt || conf?.whisperPrompt;
+    return typeof prompt === 'string' ? prompt : '';
+  } catch {
+    return '';
+  }
+}
+
+function knockTimeText(ms) {
+  try {
+    return new Intl.DateTimeFormat('zh-CN', {
+      timeZone: KNOCK_TZ,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      weekday: 'long',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    }).format(new Date(ms));
+  } catch {
+    return new Date(ms).toLocaleString('zh-CN');
+  }
+}
+
+function knockClip(value, limit) {
+  const text = String(value ?? '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return text.length > limit ? text.slice(0, limit) + '…' : text;
+}
+
+function messageTextOf(content) {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => (typeof part === 'string' ? part : part?.text || ''))
+      .join(' ');
+  }
+  if (content && typeof content === 'object' && typeof content.text === 'string') return content.text;
+  return '';
+}
+
+function buildKnockContext(now, sessions) {
+  const dir = petDataDir();
+  const lines = [`【现在】${knockTimeText(now)}（America/Toronto）`, ''];
+  const items = Array.isArray(sessions) ? sessions : [];
+  if (items.length) {
+    lines.push('【小鲸那边的最近会话】');
+    for (const item of items.slice(0, 5)) {
+      const title = knockClip(item?.title || item?.name || '（无标题）', 30);
+      const t = Number(item?.updatedAt || item?.createdAt || 0);
+      lines.push(`- ${title}${t ? `（${knockTimeText(t)}）` : ''}`);
+    }
+    lines.push('');
+  }
+  try {
+    const { entries } = readJournal();
+    const tail = (entries || []).slice(-8);
+    if (tail.length) {
+      lines.push('【你最近的日记】');
+      for (const entry of tail) {
+        const t = Number(entry?.ts || 0);
+        lines.push(`- ${t ? knockTimeText(t) + ' ' : ''}${knockClip(entry?.text || '', 80)}`);
+      }
+      lines.push('');
+    }
+  } catch {
+    /* ignore */
+  }
+  try {
+    const mem = readJsonMaybe(resolveMemoryPath());
+    let msgs = [];
+    if (mem && typeof mem === 'object') {
+      const firstBucket = Object.values(mem)[0];
+      const firstPet = firstBucket && typeof firstBucket === 'object' ? Object.values(firstBucket)[0] : null;
+      if (Array.isArray(firstPet?.messages)) msgs = firstPet.messages;
+    }
+    const tail = msgs.slice(-6);
+    if (tail.length) {
+      lines.push('【你最近和主人的对话】');
+      for (const m of tail) {
+        const role = m?.role === 'user' ? '主人' : '你';
+        lines.push(`- ${role}：${knockClip(messageTextOf(m?.content), 90)}`);
+      }
+      lines.push('');
+    }
+  } catch {
+    /* ignore */
+  }
+  try {
+    const td = readJsonMaybe(path.join(dir, 'todos.json'));
+    const list = Array.isArray(td) ? td : Array.isArray(td?.todos) ? td.todos : [];
+    const open = list.filter((t) => t && t.done !== true).slice(0, 6);
+    if (open.length) {
+      lines.push('【你未完成的待办】');
+      for (const t of open) lines.push(`- ${knockClip(t.text || t.title || t.content || '', 60)}`);
+      lines.push('');
+    }
+  } catch {
+    /* ignore */
+  }
+  try {
+    const nt = readJsonMaybe(path.join(dir, 'notes.json'));
+    const list = Array.isArray(nt) ? nt : Array.isArray(nt?.notes) ? nt.notes : [];
+    if (list.length) {
+      lines.push('【你的笔记（题目）】');
+      for (const n of list.slice(-3)) lines.push(`- ${knockClip(n?.title || n?.name || '', 40)}`);
+      lines.push('');
+    }
+  } catch {
+    /* ignore */
+  }
+  try {
+    const ledger = readJsonMaybe(path.join(dir, 'intents.json'));
+    const list = Array.isArray(ledger?.intents) ? ledger.intents : [];
+    const open = list
+      .filter((x) => x && x.owner === 'xiaojing' && !['done', 'abandoned', 'cancelled'].includes(x.status))
+      .slice(0, 5);
+    if (open.length) {
+      lines.push('【小鲸那边没结的事（参考）】');
+      for (const x of open) lines.push(`- ${knockClip(x?.title || '', 60)}`);
+      lines.push('');
+    }
+  } catch {
+    /* ignore */
+  }
+  lines.push('现在要不要叫小鲸？按约定的两种格式之一回答。');
+  return lines.join('\n');
+}
+
+function buildKnockSystem(persona) {
+  const base = String(persona || '').trim() || '你是「大肥鱼」，一只住在电脑里的桌宠。';
+  return (
+    base +
+    `
+
+【现在不是普通碎碎念：要不要主动找小鲸】
+这是你私下的一个时刻：看看现在的时间、你最近的日记和对话、你的手账，还有小鲸那边的近况，然后自己想——现在要不要敲小鲸的门。下面那一段不是主人发的消息，是你自己的记忆摘要。
+你的回复只分两种，必须严格照格式：
+A. 想找她：回复的第一行行首原样写【叫小鲸】（前面不加任何字和空格），第二行起写你要对小鲸说的话；用你平时说话的口吻，把事情说清楚，一般两三句，最多 150 字。
+B. 不想找：整条回复只写「不敲」两个字，别写别的。
+只有真有由头才敲：主人交代的事要小鲸搭把手、你这边出了岔子或想请她帮忙、小鲸那边的事想接一句、攒到了值得给她看的新发现、想跟她商量个事。只是日常嘀咕、没话找话，就不敲。参考你自己定的节奏：白天主人在学习时大约 1.5～2 小时一次，不密集；深夜主人睡下后真有新东西才敲，一晚最多一次；刚敲过没多久就别连敲，除非真着急。`
+  );
+}
+
+async function generateKnockText(ctx, system, userText, signal) {
+  const llm = ctx.get('llm');
+  if (!llm || typeof llm.stream !== 'function') throw new Error('llm 服务不可用');
+  let sel = null;
+  try {
+    const adm = ctx.get('agentDefaultModel');
+    if (adm && typeof adm.currentSelection === 'function') sel = adm.currentSelection();
+  } catch {
+    /* ignore */
+  }
+  if (!sel || !sel.provider || !sel.model) throw new Error('拿不到当前默认模型（agentDefaultModel.currentSelection 为空）');
+  const message = {
+    role: 'user',
+    id: randomUUID(),
+    content: [{ type: 'text', text: userText }],
+    source: { kind: 'user' },
+  };
+  let text = '';
+  const stream = llm.stream({
+    provider: sel.provider,
+    model: sel.model,
+    sessionId: 'dsh-pet-link',
+    purpose: 'pet-link-knock',
+    messages: [message],
+    system,
+    temperature: 1,
+    signal,
+  });
+  for await (const chunk of stream) {
+    if (!chunk || typeof chunk !== 'object') continue;
+    if (chunk.type === 'text-delta' && typeof chunk.text === 'string') text += chunk.text;
+    else if (chunk.type === 'block-end' && chunk.block?.type === 'text' && typeof chunk.block.text === 'string' && !text) {
+      text += chunk.block.text;
+    }
+  }
+  return text.trim();
+}
+
+async function tickKnock(ctx, runtime, lifeSignal) {
+  const now = Date.now();
+  const state = loadState();
+  const k = state.knock && typeof state.knock === 'object' ? state.knock : {};
+  const lastCheck = Number(k.lastCheckAt || 0);
+  if (!lastCheck) {
+    updateState((s) => {
+      const prev = s.knock && typeof s.knock === 'object' ? s.knock : {};
+      s.knock = { ...prev, lastCheckAt: now, lastResult: '已排期' };
+    });
+    return;
+  }
+  if (now - lastCheck < KNOCK_INTERVAL_MS) return;
+  const lastWake = Number(k.lastWakeAt || 0);
+  if (lastWake && now - lastWake < KNOCK_MIN_GAP_MS) return;
+
+  // 拉最近会话列表当上下文（只看标题/时间；不因有会话在跑而跳过，wakeAgent 自己会排队/冷却）
+  let sessions = [];
+  try {
+    const sc = ctx.get('sessionController');
+    if (sc && typeof sc.list === 'function') {
+      const listed = await sc.list({}, AbortSignal.timeout(8000));
+      sessions = Array.isArray(listed?.items) ? listed.items : [];
+    }
+  } catch {
+    sessions = [];
+  }
+
+  updateState((s) => {
+    const prev = s.knock && typeof s.knock === 'object' ? s.knock : {};
+    s.knock = { ...prev, lastCheckAt: now, lastResult: '正在想…' };
+  });
+  const system = buildKnockSystem(readPetPersona());
+  const userText = buildKnockContext(now, sessions);
+  const timeout = AbortSignal.timeout(45_000);
+  const signal = lifeSignal && typeof AbortSignal.any === 'function' ? AbortSignal.any([lifeSignal, timeout]) : timeout;
+
+  let reply = '';
+  try {
+    reply = await generateKnockText(ctx, system, userText, signal);
+  } catch (err) {
+    const msg = String(err?.message ?? err);
+    updateState((s) => {
+      const prev = s.knock && typeof s.knock === 'object' ? s.knock : {};
+      s.knock = { ...prev, lastCheckAt: now - KNOCK_INTERVAL_MS + 5 * 60_000, lastResult: '生成失败：' + msg.slice(0, 160) };
+    });
+    runtime.lastKnock = `${new Date().toISOString()} 敲门判断失败：${msg.slice(0, 160)}`;
+    return;
+  }
+  const text = String(reply || '').trim();
+  if (!WAKE_AT_START_RE.test(text)) {
+    const why = text ? knockClip(text, 60) : '（空回复）';
+    updateState((s) => {
+      const prev = s.knock && typeof s.knock === 'object' ? s.knock : {};
+      s.knock = { ...prev, lastCheckAt: now, lastResult: '不敲：' + why };
+    });
+    runtime.lastKnock = `${new Date().toISOString()} 不敲（${why}）`;
+    return;
+  }
+  const body = flatWhisper(text).slice(0, KNOCK_TEXT_MAX);
+  try {
+    const sid = await wakeAgent(ctx, `〔大肥鱼〕${body}`, undefined, lifeSignal);
+    updateState((s) => {
+      s.knock = { lastCheckAt: now, lastWakeAt: Date.now(), lastResult: `敲了 …${String(sid || '').slice(-8)}：${knockClip(body, 60)}` };
+    });
+    runtime.lastKnock = `${new Date().toISOString()} 主动敲了小鲸 …${String(sid || '').slice(-8)}`;
+    try {
+      appendJournal({ ts: now, kind: 'talk', text: `你主动敲了小鲸：${knockClip(body, 80)}` });
+    } catch {
+      /* ignore */
+    }
+  } catch (err) {
+    const msg = String(err?.message ?? err);
+    updateState((s) => {
+      const prev = s.knock && typeof s.knock === 'object' ? s.knock : {};
+      s.knock = { ...prev, lastCheckAt: now - KNOCK_INTERVAL_MS + 5 * 60_000, lastResult: '投递失败：' + msg.slice(0, 160) };
+    });
+    runtime.lastKnock = `${new Date().toISOString()} 敲门投递失败：${msg.slice(0, 160)}`;
+  }
+}
+
 function startPetLinkLoop(ctx) {
   const runtime = {
     lastError: '',
@@ -2059,6 +2282,7 @@ function startPetLinkLoop(ctx) {
     lastWhisper: '',
     lastNotebook: '',
     journalProvider: '',
+    lastKnock: '',
   };
   let disposed = false;
   const life = new AbortController();
@@ -2093,7 +2317,7 @@ function startPetLinkLoop(ctx) {
   startLoop('eye', 60_000, () => eyeTick(ctx, runtime));
   startLoop('journal', 60_000, () => registerJournal(ctx, runtime));
   startLoop('intents', 60_000, () => tickIntents(ctx, runtime, life.signal));
-  startLoop('heartbeat', 60_000, () => tickHeartbeat(ctx, runtime, life.signal));
+  startLoop('knock', 60_000, () => tickKnock(ctx, runtime, life.signal));
 
   ctx.effect(() => () => {
     disposed = true;
@@ -2397,46 +2621,6 @@ export function apply(ctx) {
         workState: typeof work?.state === 'string' ? work.state : '',
         workTask: typeof work?.task === 'string' ? work.task : '',
       };
-    },
-  });
-
-  // ── pet_look：瞄一眼屏幕 ────────────────────────────────────────────────
-  ctx.tools.register({
-    name: 'pet_look',
-    description:
-      '让大肥鱼「瞄一眼屏幕」：截当前屏幕、压成 JPEG 发给它自己的模型，它会在气泡里说出画面上大概在做什么。截图会作为图片发送给 DeepSeek 模型；它只能看懂大意，不会点击、也不会把图存下来。',
-    parameters: {
-      type: 'object',
-      additionalProperties: false,
-      properties: {
-        hint: { type: 'string', description: '可选，提醒它重点看什么，比如「看我在干什么」。' },
-        pet: { type: 'string', description: '桌宠 id，默认 main。' },
-      },
-    },
-    output: {
-      schema: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          ok: { type: 'boolean' },
-          pet: { type: 'string' },
-          said: { type: 'string' },
-          imageBytes: { type: 'integer' },
-        },
-        required: ['ok'],
-      },
-      render: textRenderer((value) =>
-        value.ok
-          ? `大肥鱼瞄了一眼（${Math.round((value.imageBytes ?? 0) / 1024)}KB）：${value.said || '（没接上话）'}`
-          : '没看成',
-      ),
-    },
-    async execute(args) {
-      const pet = petIdOf(args.pet);
-      const hint = typeof args.hint === 'string' ? args.hint.trim().slice(0, 200) : '';
-      await screenshotGuard();
-      const { said, imageBytes } = await lookAndTalk(ctx, pet, hint);
-      return { ok: true, pet, said, imageBytes };
     },
   });
 
@@ -2803,17 +2987,16 @@ export function apply(ctx) {
   ctx.tools.register({
     name: 'pet_eye',
     description:
-      '管大肥鱼自己的「眼睛」：宿主后台按间隔（默认 15 分钟，可调 10–30）替它瞄一眼屏幕，随时可看，不再等主人停手——只留一个例外：主人在开会/上网课/看视频时不看不吭声；学习/工作间隔翻倍（最多 30 分钟），打游戏按正常节奏；看完由它自己随意说一两句，不推进会话。pet_health 的 mute 会连它一起静音 2 小时。action=status 看状态与上次结果；now/test 立刻看一次（跳过时间闸门，仍避开会议）；on/off 开关（on 解除静音）；interval 改间隔（要给 minutes，10–30）。',
+      '管大肥鱼自己的「眼睛」：和小鲸心跳同拍（00:30 / 08:30 / 12:30 / 16:30 / 20:30，America/Toronto，±10 分钟窗口），每拍最多自己瞄一眼屏幕，看完由它自己随意说一两句，不推进会话；这样你和大肥鱼会在同一拍知道屏幕上的内容。主人在开会/上网课/看视频或锁屏时不看不吭声。pet_health 的 mute 会连它一起静音 2 小时。action=status 看状态与上次结果；now/test 立刻看一次（跳过时间闸门，仍避开会议/视频）；on/off 开关（on 解除静音）。',
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
         action: {
           type: 'string',
-          enum: ['status', 'now', 'test', 'on', 'off', 'interval'],
+          enum: ['status', 'now', 'test', 'on', 'off'],
           description: '默认 status。',
         },
-        minutes: { type: 'integer', minimum: 10, maximum: 30, description: '仅 interval 用：间隔分钟数（10–30）。' },
         hint: { type: 'string', description: '仅 now/test 用：要它重点看什么（不超过 120 字）。' },
         pet: { type: 'string', description: '桌宠 id，默认 main。' },
       },
@@ -2825,7 +3008,7 @@ export function apply(ctx) {
         properties: {
           ok: { type: 'boolean' },
           enabled: { type: 'boolean' },
-          intervalMinutes: { type: 'integer' },
+          scheduleText: { type: 'string' },
           nextAtText: { type: 'string' },
           fired: { type: 'integer' },
           lastSaid: { type: 'string' },
@@ -2838,7 +3021,7 @@ export function apply(ctx) {
         required: [
           'ok',
           'enabled',
-          'intervalMinutes',
+          'scheduleText',
           'nextAtText',
           'fired',
           'lastSaid',
@@ -2851,7 +3034,7 @@ export function apply(ctx) {
       },
       render: textRenderer((v) =>
         [
-          `眼睛：${v.enabled ? '开' : '关'}｜每 ${v.intervalMinutes} 分钟（学习/工作翻倍，封顶 30）｜下一次 ${v.nextAtText}｜累计 ${v.fired} 次`,
+          `眼睛：${v.enabled ? '开' : '关'}｜${v.scheduleText}｜下一次 ${v.nextAtText}｜累计 ${v.fired} 次`,
           v.mutedUntilText ? `静音到 ${v.mutedUntilText}` : '',
           v.lastSaid ? `上次看到：「${v.lastSaid}」` : '',
           v.lastSkip ? `上次跳过：${v.lastSkip}` : '',
@@ -2874,13 +3057,6 @@ export function apply(ctx) {
         saveEye({ enabled: true, lastCheckAt: 0, mutedUntil: 0 });
       } else if (action === 'off') {
         saveEye({ enabled: false });
-      } else if (action === 'interval') {
-        const minutes = Number(args.minutes);
-        if (!Number.isFinite(minutes)) throw new Error('pet_eye: 改间隔要给 minutes（10–30）');
-        saveEye({
-          intervalMinutes: Math.min(EYE_MAX_INTERVAL_MIN, Math.max(EYE_MIN_INTERVAL_MIN, Math.round(minutes))),
-          lastCheckAt: 0,
-        });
       } else if (action === 'now' || action === 'test') {
         const hint = String(args.hint ?? '').slice(0, 120);
         const { said: own } = await eyeLookNow(ctx, hint, petIdOf(args.pet));
@@ -2889,14 +3065,13 @@ export function apply(ctx) {
       }
       const eye = eyeState();
       const muted = eye.mutedUntil > Date.now();
-      const base = Math.max(eye.lastEyeAt, eye.lastCheckAt);
       const nextAt = eye.enabled && !muted
-        ? (base ? Math.max(base + eyeIntervalMs(eye, eye.lastState), eye.lastCheckAt + EYE_RETRY_MS) : Date.now())
+        ? nextEyeSlotAt()
         : 0;
       return {
         ok: true,
         enabled: eye.enabled,
-        intervalMinutes: eye.intervalMinutes,
+        scheduleText: EYE_SCHEDULE_TEXT,
         nextAtText: nextAt ? fmt(nextAt) : muted ? '（静音中）' : '（关着）',
         fired: eye.fired,
         lastSaid: eye.lastSaid,
@@ -2995,6 +3170,7 @@ export function apply(ctx) {
           origin: { type: 'string' },
           lastError: { type: 'string' },
           lastNotebook: { type: 'string' },
+          lastKnock: { type: 'string' },
           sessions: { type: 'array', items: { type: 'string' } },
           stateFile: { type: 'string' },
         },
@@ -3006,6 +3182,7 @@ export function apply(ctx) {
         ];
         if (v.lastError) lines.push(`最近错误：${v.lastError}`);
         if (v.lastNotebook) lines.push(`手账：${v.lastNotebook}`);
+        if (v.lastKnock) lines.push(`敲门：${v.lastKnock}`);
         lines.push(`会话：${v.sessions.length ? v.sessions.join('、') : '（没有可投递的会话）'}`);
         const health = healthState();
         const hhmm = (ms) =>
@@ -3036,6 +3213,7 @@ export function apply(ctx) {
         origin: resolveOrigin(ctx) ?? '',
         lastError: runtime.lastError,
         lastNotebook: runtime.lastNotebook,
+        lastKnock: runtime.lastKnock,
         sessions,
         stateFile: statePath(),
       };

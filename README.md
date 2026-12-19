@@ -1,201 +1,135 @@
 # dsh-pet-link
 
-把桌宠「大肥鱼」（[dsh-pet](https://github.com/wqty123/dsh-pet)）接进 DSH：
-主 agent 能指挥它，它也能反向叫醒主 agent。
+把桌宠「大肥鱼」（[dsh-pet](https://github.com/wqty123/dsh-pet)）接进 DSH：主 agent 能指挥它，它也能主动回来找主 agent。
 
-不 fork dsh-pet，只用它的公开 HTTP API 和 `petApi7340` 扩展点。
+不 fork dsh-pet，只用它的 HTTP API 和 `petApi7340` 扩展点。当前版本 1.9.0，历史变更见 [CHANGELOG.md](CHANGELOG.md)。
 
-## 工具（14 个）
+## 安装
+
+这是个 DSH bundle：装进 profile 后，`cordis.patch.yml` 会把 `pet-link` 编进加载项。首次安装或改了插件代码后，重启 DSH 生效。
+
+## 工具（13 个）
 
 | 工具 | 用途 |
 |---|---|
-| `pet_say` | 在屏幕上说一句（气泡，不走它的模型） |
-| `pet_chat` | 真正聊一句（走它的模型和记忆） |
-| `pet_state` | 看它醒着/睡着、气泡说什么、在做什么动作 |
-| `pet_look` | 截屏发给它，让它说画面上在干什么 |
-| `pet_health` | 健康提醒（每小时 :00/:40，三段池） |
-| `pet_notify` | 宿主事件（回合结束/权限确认/出错）弹气泡 |
-| `pet_inbox` | 看它那边最近的对话 |
-| `pet_journal` | 读/写它的日记 |
-| `pet_trio` | 三人行模式（smart / all / off） |
-| `pet_eye` | 眼睛：隔 10–30 分钟看一眼屏幕（默认 15），会议/视频时不看 |
-| `pet_pin` | 钉住投递目标会话 |
-| `pet_ring` | 模拟菜单点击，验证反向通道 |
-| `pet_intent` | 自主待办账本（add / list / done / abandon / snooze） |
-| `pet_link_info` | 排障：版本、端口、会话、健康提醒 |
+| `pet_say` | 让它弹个气泡说一句（最多 500 字；不走它的模型，不写对话记忆） |
+| `pet_chat` | 真正聊一句（最多 2000 字；走它的人设、记忆和模型，回复写进 `memory.json`） |
+| `pet_state` | 看它睡着还是醒着、气泡里在说什么、在做什么动作 |
+| `pet_inbox` | 翻它那边的聊天记录，默认只给上次读过之后的新消息 |
+| `pet_journal` | 读它的事件日记（`read`）、替它记一条（`add`）、查文件位置（`path`） |
+| `pet_trio` | 三人行模式：`status` / `smart` / `all` / `off` |
+| `pet_pin` | 钉住叫醒和投递的目标会话：`status` / `pin` / `clear` |
+| `pet_ring` | 模拟点菜单叫小鲸，验证反向通道；绕过投递冷却 |
+| `pet_intent` | 自主待办账本：`add` / `list` / `done` / `abandon` / `snooze` / `reset` |
+| `pet_health` | 健康提醒：`status` / `test` / `on` / `off` / `mute` |
+| `pet_eye` | 它的眼睛：`status` / `now` / `test` / `on` / `off`；`now` / `test` 可带 `hint` |
+| `pet_notify` | 宿主事件气泡：`status` / `on` / `off` / `test` |
+| `pet_link_info` | 排障：版本、端口、可选会话、健康提醒、手账 / 敲门最近状态、错误、状态文件 |
 
-## 反向通道
+## 三人行与反向投递
 
-- 它在回复或碎碎念里写 `【叫小鲸】`，消息投到你钉住的会话
-- 三人行：`smart` 只在带标记时叫醒，`all` 每句都叫，`off` 都不叫
-- 投递走 `wakeAgent()` 的 90 秒共用锁，心跳/意图/标记共用；`pet_ring` 可绕过验证通道
+- **对话回复**：读 `memory.json` 里新增的 assistant 消息。`smart`（默认）只投开头带 `【叫小鲸】` 的回复；`all` 每一条 assistant 回复都投（90 秒合并一次）；`off` 都不投。
+- **碎碎念**：见下一节。只有开头带 `【叫小鲸】` 的才投，`all` 模式也不例外。
+- 叫醒标记必须写在**开头**：`【叫小鲸】`、`〔叫小鲸〕`、`[叫小鲸]` 都认，写在句子中间不算。
+- 默认投到 `pet_pin` 钉住的会话；没钉或钉子那个会话不在了，就投最近活动的会话。
+- 对话回复和碎碎念发现目标会话正在跑一轮（或输入框里有排队消息）时先不硬塞，游标不推进，等下一轮再递。
+- 各类自动投递共用 90 秒冷却；同一句话在两条通道之间 10 分钟内只投一次。首次启动只锚定，不补投旧消息。
 
 ## 碎碎念
 
-它自己的模型隔一段时间冒一句闲话（默认 5 分钟），带 `【叫小鲸】` 的会投给主 agent。
+碎碎念由 dsh-pet 自己生成，只写 `/state` 的气泡、不进 `memory.json`。本插件每 5 秒看一次：
+
+- 新的一句开头带 `【叫小鲸】` 才投给主 agent；同一句 10 分钟内只投一次，不会两条路各投一遍。
+- 新的一句里带手账指令的话，不管叫不叫小鲸都会替它记账。
+
+## 手账（待办 / 笔记 / 完成）
+
+大肥鱼在回复或碎碎念里单独起一行写指令，插件替它写进 dsh-pet 面板的待办 / 笔记：
+
+```text
+【待办】明天 9 点前把作业交了
+【笔记】面试准备：把项目经历整理好
+【完成】作业
+```
+
+- `【笔记】标题：正文` 可以带正文；一段话最多处理 5 条。
+- `【完成】关键词` 按包含匹配第一条未完成待办并勾掉；没匹配到就记一笔 `missed` 跳过。
+- 写失败不推进游标，下一轮会重试。
 
 ## 日记
 
-存在 `$DSH_HOME/dsh-pet/journal.jsonl`（一行一条 JSON）：
-- 首行是 anchor（它的自我定位）
-- `kind`：`event`（有情绪/事件词）、`talk`（闲聊）、`anchor`
-- 每次对话前注入最近的 12 条事件 + 4 条闲聊
-- 每轮对话后自动记一行
+它自己的事件日记，和 `memory.json` 同目录（通常是 `$DSH_HOME/dsh-pet/journal.jsonl`），一行一条 JSON：
 
-要让它用上，`main-config.jsonc` 里加：
+- `kind`：`event`（命中情绪 / 事件词）、`talk`（闲聊）、`anchor`（它的自我定位，永久保留）。
+- 每轮对话后自动记一行；主动敲门、成功叫醒的碎碎念也会记一条 `talk`。
+- 每次对话前注入最近的 12 条 `event` + 4 条 `talk`（外加 `anchor`）。
+- 总共最多留 600 行，超出从头裁掉旧条目。
+
+让它用上日记，在 `$DSH_HOME/dsh-pet/main-config.jsonc` 里加：
 
 ```jsonc
 "memory": { "provider": "pet-link-journal" }
 ```
 
-## 配置（`$DSH_HOME/dsh-pet/main-config.jsonc`）
+## 主动敲门
 
-- `pets[0].position`：住在哪（`corner` + `margin`）
-- `pets[0].whisperPrompt`：它的人设和规矩（碎碎念、看屏、分工）
-- `voiceEnabled` / `voiceName`：语音播报（`edge/zh-CN-XiaoyiNeural` 免 key）
+插件每 45 分钟自己判断一次「现在要不要主动找小鲸」，不是每次都会敲：
+
+- 用宿主的默认模型跑一轮（无工具），system 是大肥鱼的人设；上下文包括当前时间（America/Toronto）、最近 5 个会话标题和时间、它最近的日记和对话、未完成待办、笔记标题、小鲸没结的意图。
+- 回复第一行行首原样写 `【叫小鲸】` 才算想找，正文最多 300 字，投进会话并记一条日记；回「不敲」或格式不对只更新状态，不打扰任何人。
+- 这次判断的回复不写 `memory.json`、不占气泡。即使目标会话正在跑也会先判断，投递受共用的 90 秒冷却约束。
+- 首次启动只排期，45 分钟后才有第一次判断；两次敲醒至少隔 20 分钟；生成或投递失败 5 分钟后重试。
+- 最近一次结果看 `pet_link_info` 里的 `lastKnock`。
+
+## 健康提醒
+
+固定钟点制，每小时 `:00` 和 `:40` 弹一句，夜里也不停，但最近 3 小时没有任何会话活动就不打扰：
+
+- 00–08 半夜池（催睡 + 关心）、08–20 白天池（休息 + 活动）、20–24 夜间池（收工 + 关系），各池内容轮换。
+- 只弹气泡，不走模型，不花生成额度。
+- `pet_health mute` 静音 2 小时，并连眼睛一起停；`pet_eye on` 可单独恢复眼睛，`pet_health on` 会顺带解除健康提醒的静音。
+
+## 眼睛（`pet_eye`）
+
+和小鲸心跳同拍：**00:30 / 08:30 / 12:30 / 16:30 / 20:30**（America/Toronto，窗口 ±10 分钟）。每拍最多自己瞄一眼屏幕，看完由它自己的模型随意说一两句，不推进会话。
+
+- 1.9.0 起不再按分钟间隔，也没有 `interval` 参数；与 dsh-whale-pulse 的拍点一致。
+- 开会、上网课或共享屏幕、看视频、锁屏、关闭或静音时都不看也不吭声。
+- `pet_eye now` / `test` 立即看一次（跳过钟点闸门，仍避开会议 / 视频）；`hint` 最多 120 字。
+
+## 意图账本（`pet_intent`）
+
+给自己或大肥鱼记的「到点要做」清单，存在 `$DSH_HOME/dsh-pet/intents.json`：
+
+- `owner` 可选 `xiaojing`（默认）或 `dafeiyu`；`due` 支持 ISO、`YYYY-MM-DD HH:mm`（Toronto 时间）、`+2h` / `+30m` / `+1d`。
+- 插件后台每 60 秒查一次，到点的条目会叫醒会话处理；23:00–08:00 不自动叫。
+- 同一条 24 小时内只叫一次；每天自动唤醒有预算上限（默认 18 次，与心跳原预算口径一致）；目标会话忙时先跳过，投递失败按 10 分钟 / 1 小时 / 6 小时退避，重试 3 次仍失败记为 `failed`。
+- 账本损坏时工具会报错，确认后可用 `action=reset` 人工重置；操作日志在同目录 `intents.log`。
+
+## 事件通知（`pet_notify`）
+
+监听宿主事件，在它屏幕上弹个小气泡：回合跑完、出错、输出被截断、等你确认权限或回答问题。子代理会话不提醒。只弹气泡，不经过它的模型、不写记忆、不耗生成额度。默认开；`test` 绕过开关直接试一条。
+
+## 文件与状态
+
+- 运行代码：`index.js`（插件入口与各循环）、`intents.js`（意图账本）、`schedule.js`（健康钟点）、`probe.py`（只读探测前台窗口 / 输入状态）、`capture.py`（截屏）、`cordis.patch.yml`（bundle 补丁）。
+- dsh-pet 数据目录默认 `$DSH_HOME/dsh-pet/`：读 `memory.json`、`main-config.jsonc`、`journal.jsonl`、`todos.json`、`notes.json`、`intents.json`；写 `journal.jsonl`、`intents.json`、`intents.log`，以及手账通过它的 HTTP API 落盘。
+- 本插件运行状态：profile 目录下的 `dsh-pet-link.state.json`（三人行游标、眼睛、健康、敲门、通知开关、钉住的会话等），由 `pet_link_info` 给出实际路径。
 
 ## 常见问题
 
-**改了插件不生效** → 重启 DSH（插件代码只加载一次）。
+**改了插件不生效？** → 重启 DSH，插件代码只在启动时加载。
 
-**消息投错会话** → 用 `pet_pin` 重新钉；`pet_link_info` 能看到当前钉的是谁。
+**它说了 `【叫小鲸】` 但我没收到？** → 先看 `pet_trio` 是不是 `off`、标记是不是在开头、钉住的会话是否还在；目标会话正忙时消息会等下一轮。`pet_link_info` 能看到当前会话、最近错误和投递状态。
 
-**大肥鱼写了【叫小鲸】但没收到** → 先看 `pet_trio` 是否 off、钉住的会话是否还在；1.2.0 之前的版本在 user/assistant 共用时间戳时会漏消息，升级到 1.2.0 后按「上一条消息签名」判断新增，不再漏。
+**主动敲门一直没动静？** → 首次启动要等 45 分钟才判断第一次；宿主拿不到默认模型时会失败，结果记在 `pet_link_info.lastKnock`。它也可能只是判断后回了「不敲」。
 
-## 版本
+**眼睛不动？** → 看 `pet_eye status` / `pet_link_info` 有没有被静音或报错；会议、视频、锁屏和最近 3 小时无人活动时跳过是正常行为。
 
-- 0.1：单向工具（说话、状态）
-- 0.2：反向通道（右键菜单 → 叫醒 agent）
-- 0.7：健康提醒改钟点制
-- 0.8：三人行
-- 0.9：眼睛、日记、pet_pin、pet_walk
-- 0.9.10：三人行游标改时间戳
-- 0.9.11：日记 provider 注册名修复
-- 0.9.12：碎碎念轮询 30s→5s
-- 0.9.13：眼睛/菜单开口前抢记气泡碎碎念
-- 1.2.0：删 pet_walk 与右键菜单三项（连同「更多」入口）；三人行游标改消息签名
+## 测试
+
+`node test-intents.mjs` 跑意图账本自测（账本读写在临时目录，跑完即删）。其余工具与定时行为依赖 DSH、dsh-pet 运行环境，需要实机验证。
 
 ## License
 
 MIT
-
-## 0.9.14 硬修（2026-12-12）
-
-按源码审查的 P1 清单做了第一批修复：
-
-- `probe.py` 补进仓库与 `files` 清单（此前安装包缺它，重装后眼睛会坏）
-- 状态文件改原子写（写 tmp 再 rename）；解析失败把坏文件改名 `.corrupt-<ts>` 备份，并在配置异常时让「眼睛默认开」失效
-- 所有截图入口统一走 `screenshotGuard()`：探测失败、会议/视频、锁屏、眼睛关闭/静音一律拒绝；`eyeLookNow` 不再「探测失败硬截」；`eyeTick` 把碎碎念抢记挪到探测前，并复检开关
-- `pet_walk`：并发安全改 false；按宠物加移动 token（新任务取消旧任务）；最后一段也等待补间；回读 `/state` 真实坐标（读不到标 `verified:false`）；`speed` 按平台约 85px/s 上限折算
-- `engines.dsh` 改为 `>=0.2.2-rc.1 <0.3.0`（标准 semver 实测匹配 0.2.2-rc.5）
-
-仍未做：后台任务拆分（P1-04）、Trio/Whisper 去重与游标（P1-07/08/09）、会话选择竞态（P1-10）、信任边界（P1-11）、卸载取消（P1-12）、状态缓存与日志（P2）。
-
-## 0.9.15 第二批（2026-12-12）
-
-按 GPT 源码审查报告的 P1 清单补第二轮，重点是「消息不丢、不重复、后台不互相堵」：
-
-- **后台循环拆分**（P1-04）：健康提醒 60s、三人行 10s、碎碎念 5s、眼睛 60s、日记注册 60s 各走独立定时器；菜单长轮询不再被 /chat 的 150 秒超时拖住。卸载时统一 clearTimeout。
-- **游标拆分**（P1-08）：trio.lastReadTs 只做自动投递游标；trio.inboxTs 只给 pet_inbox 读/标记已读。翻收件箱不再吞掉没展示的消息，也不会跨宠物共用游标。
-- **投递失败不吞消息**（P1-09）：三人行投递失败最多重试 3 轮再跳过；碎碎念失败不推进 counter，30 秒后重试。成功后才记去重表。
-- **跨通道去重**（P1-07）：pollTrio 投递成功也写 whisperSeen，同一句话不会再被 pollWhisper 投第二遍；去重 key 统一用去掉唤醒标记后的正文。
-- **会话只选一次**（P1-10）：先 pick 出 sessionId，再判断忙碌、再投递（wakeAgent 接受显式 sessionId），检查与投递之间不会再换会话。
-- **卸载清定时器**（P1-12 部分）：dispose 时清掉所有 startLoop 定时器，不再留幽灵循环。
-
-未做：P1-11（桌宠消息低信任标记/循环限频）、P1-12 的 AbortController 全链取消、P2 系列。
-
-## 0.9.16 第三批（2026-12-12）
-
-收尾剩下的 P1-11 与 P2 里能安全落地的几条：
-
-- **P1-11（部分）**：smart 模式加 30 秒投递下限，避免桌宠连环碎碎念刷屏；低信任标记沿用〔大肥鱼〕/〔大肥鱼·碎碎念〕前缀。
-- **P2-02**：健康提醒先拿 healthBusy 锁再 await，test 不会重入。
-- **P2-05**：resolveOrigin 只接受 127.0.0.1/localhost/[::1] 的 http 地址，callPet 禁止重定向，防止 Origin 被换掉。
-- **P2-10**：日记 600 行上限不再裁掉 anchor（自我定位），保留 anchor + 最近 599 条。
-- **P2-11（部分）**：callPet 应答必须是对象，null/标量直接报「应答结构异常」，不再假成功。
-
-未做：P1-12 的 AbortController 全链取消、P2-13 拆分 index.js、P2-08 状态缓存重构。
-
-## 1.0.0 正式版（2026-12-12）
-
-按 GPT 源码审查报告把剩余的 P1/P2 收完，作为第一个正式版本：
-
-- **全链取消（P1-12 完成）**：插件级 `AbortController`。卸载时中止菜单长轮询、HTTP 请求和退避等待；`spawnTracked()` 集中登记 Python 子进程，`dispose` 时 SIGKILL 并等 `close`；活跃子进程集合清空。fetch 同时受「请求超时」和「插件生命周期」两个信号约束（`AbortSignal.any`）。
-- **状态缓存（P2-08 部分）**：`loadState` 加 500ms/mtime 缓存，`saveState` 写后同步缓存；高频轮询不再每跳都完整读盘解析。
-- **健康测试隔离（P2-03）**：`ephemeral`（test）不再改 `healthCheckedAt`，失败时也不改 `nextAt`，只弹一句、不扰动正式节奏。
-- **眼睛下次时间（P2-04）**：显示改为 `max(上次看 + 间隔, 上次检测 + 5 分钟重试)`，不再把「跳过检测」算成「下次一定能看」；首次未跑过时显示当前时间而不是 1970。
-- **截图临时文件（P2-06）**：每次截图建独立临时目录（`mkdtempSync`）并在 finally 删整目录；Python 超时先 SIGKILL 再等 `close` 收尾；`probe.py` 的 stdout 上限 1MB。
-- **Profile 目录（P2-07 部分）**：推不出 profile 时退到 `os.tmpdir()/dsh-pet-link-state`，不再和别的插件共用裸 tmp。
-- **通知节流与脱敏（P2-09）**：先占节流坑再发，并发事件不会同时穿透；通知文本里的 `C:\...`、`/Users/...` 路径替换成 `…`。
-- **pet_walk 速度**：`speed` 真正参与折算（平台上限约 85px/s，可调慢）。
-
-仍未做：P2-13 拆分 2400 行 index.js（纯重构，行为不变；为 1.0 稳定性先保持单文件），P2-08 的「碎碎念检查时间少写盘」只做了读取缓存。
-
-## 架构说明
-
-单文件插件（index.js，约 2900 行），按注释分段：基础工具/HTTP 客户端、持久状态、三人行消息、健康、眼睛与截图、日记、通知、会话投递、工具注册。外部依赖只有 dsh-pet 的 HTTP API 与 `petApi7340` 扩展点，不 fork 宿主。
-
-## 1.0.1（2026-12-12）
-
-- **跨通道去重补漏**：`pollTrio` 与 `pollWhisper` 是两条独立循环，同一条「带【叫小鲸】的对话回复」可能两条都投（实机复现：同一句 02:40 先以碎碎念、再以三人行各到一次）。加同步占位 `claimDelivery()`（检查 10 分钟去重表 + 进程内在途集合，在第一个 await 前占位），投递成功或失败都在 finally 释放。`pollTrio` 投递前也会查去重表了。
-
-## 1.0.2 意图账本（2026-12-12，仓库未部署）
-
-- 新增 `intents.js` + 4 个工具（`intent_add` / `intent_list` / `intent_done` / `intent_snooze`）
-- 每分钟扫到期意图，安静时段/每日预算/24h 节流/退避规则都在 `intents.js` 里
-- 账本默认落在 `D:\DSH_DATA\大肥鱼\intents.json`，处理日志 `intents.log`
-- 设计草案见 `D:\DSH_DATA\文档\意图调度-设计草案.md`
-
-部署节奏：先仓库、后复核、再随重启上线。
-
-## 1.1.0 自主唤醒（2026-12-12）
-
-主题：给自己和大肥鱼加「分时段心跳」和「待办意图账本」，替掉不兼容的 dsh-proactive。
-
-- **心跳**：v1.5.0 起全天每 2 小时一拍（00:30 / 02:30 / … / 22:30，共 12 拍，夜里不再静默）；只认 :30 后 ±10 分钟；意图/心跳共用每日预算 18 次；主人在会议/看视频时这一拍跳过（锁屏照常叫）；**正在沟通/工作阶段跳过**（有会话在跑/排队，或最近 10 分钟有会话活动）。唤醒走 `wakeAgent`，并在 `大肥鱼\wake-notes.jsonl` 记一条笔记（字段对齐 dsh-proactive 的 runs.jsonl：kind/id/slot/sessionId/result/budgetDelta）。
-- **意图账本**：`大肥鱼\intents.json`（临时文件 + rename 原子写）。新工具 `pet_intent`：add / list / done / abandon / snooze；时间支持 ISO、`YYYY-MM-DD HH:mm`、`+2h` / `+30m` / `+1d`。`tickIntents` 每 60 秒扫到期：同一条 24 小时只叫一次，失败退避 10m/1h/6h，每日最多 6 次，23:00–08:00 静默。
-- **眼睛**：按大肥鱼的意见「留着但改」——默认 30 分钟、范围 20–40；锁屏/游戏/开会不截；手动「瞄一眼」保留。
-- **共用一把锁**：所有唤醒都经过 `wakeAgent()` 的 90 秒锁——心跳、意图、大肥鱼【叫小鲸】共用；菜单点击和 `pet_ring` 是你显式操作，允许绕过。
-- **测试**：`node test-intents.mjs` → all pass（UTC / Asia-Shanghai / America-Toronto）。
-
-### 1.1.0 复审修复
-
-- 账本读取失败 → `loadError` + `.corrupt-*` 隔离，不再静默覆盖
-- 意图/心跳共用每日预算，投递前预占、写不进就不叫
-- 唤醒笔记成功失败都记（`wake-notes.jsonl`）
-- 意图文本按「不可信上下文」处理并截断；不可逆操作先问主人
-- 时区固定 `America/Toronto`，测试覆盖 UTC / Asia-Shanghai / America-Toronto
-- 心跳槽位幂等（保留 3 天）、定时器不累积、只留 `pet_intent` 一个工具
-
-## 1.2.0（2026-12-13）
-
-- **删掉 `pet_walk`**：长距离移动实测失效（平台补间上限导致走不完），不再保留这个工具与相关常量。
-- **删掉右键菜单三项**（小鲸，来一下 / 瞄一眼我这边 / 静音 2 小时）与菜单注册、长轮询、点击处理；dsh-pet 的「更多」入口只挂第三方菜单项，插件不再注册后它会自动消失，不用改宿主。
-- **三人行游标修 bug**：memory.json 里同一次问答的 user/assistant 常共用同一个 ts，旧版按 `ts > lastReadTs` 找新消息会漏掉同 ts 的带标记回复。改为记「上一条消息签名」（ts|role|长度|首尾片段），从尾部反查锚点取其后消息；所有推进游标处同步写 `lastSig`，升级后首次轮询只锚定不补投。
-- **健康静音连眼睛**：原「静音 2 小时」的语义移到 `pet_health mute`，同时静音健康提醒与眼睛；单独恢复眼睛用 `pet_eye on`。
-- `pet_link_info` 去掉菜单/点击字段，只留版本、端口、错误、会话、健康状态。
-- `package.json` 版本 1.2.0；工具数 14。
-
-## 1.3.0（2026-12-14）
-
-- 手账：大肥鱼在对话回复或碎碎念里单独起一行写 `【待办】内容` / `【笔记】标题：正文`，pet-link 的 `pollNotebook` / `pollWhisper` 循环解析后 POST 到 dsh-pet 的 `/todos`、`/notes` 写进面板；`notebookSeen` 24h 去重、`notebookInFlight` 防并发重复；单段最多 5 条
-- 放开叫铃：行首不带括号的「叫小鲸 …」也算按铃（`WAKE_AT_START_RE`），投递前用 `stripWakePrefix` 切掉裸前缀
-- `pet_link_info` 增加 `lastNotebook` 字段
-
-## 1.4.0（2026-12-15）
-
-- 心跳改成每 2 小时一拍：`HEARTBEAT_SLOTS = [8, 10, 12, 14, 16, 18, 20, 22]`，00–07 静默；`HEARTBEAT_DAILY_BUDGET` 6 → 12（意图/心跳共用）
-- `intents.js` 的 `heartbeatSlotAt` 默认 slots 同步改为 8 个
-- 心跳笔记在 `D:\DSH_DATA\大肥鱼\wake-notes.jsonl`（每拍一行，成功/跳过/失败都记）
-
-## 1.5.0（2026-12-15）
-
-- 取消 00–07 静默：`HEARTBEAT_SLOTS = [0,2,4,6,8,10,12,14,16,18,20,22]`、`HEARTBEAT_QUIET_END = 0`，全天 12 拍；`HEARTBEAT_DAILY_BUDGET` 12 → 18
-- 新增 `heartbeatActiveConversation`：有会话在跑/排队或最近 10 分钟有会话活动时，心跳这一拍跳过（wake-notes 记 skipped / 正在沟通/工作），不喧宾夺主
-- 待答题超时：`ask_user_question` 在 profile 层已配 `mode: timed, timeout: 1800`（30 分钟无回应返回 pending，视为跳过）
-
-## 1.6.0（2026-12-15）
-
-- 手账加【完成】：她单独起一行写 `【完成】待办里的几个字`，按包含匹配找到那条未完成待办，用 `PATCH /todos/<id> {"done":true}` 勾上；没匹配到记入 missed 并照常推进游标，不卡循环
-- 待办/笔记/完成同一套去重（`notebookSeen`，24h）与并发占位；`notebookSeen` 键：`todo:内容` / `done:内容` / `note:标题:正文`
-- `parseNotebookCommands` / `applyNotebookCommands` 同步覆盖碎碎念与对话两条通道

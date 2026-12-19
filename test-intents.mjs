@@ -13,8 +13,6 @@ import {
   formatDue,
   parseDueAt,
   resetLedger,
-  heartbeatSlotAt,
-  slotKeyOf,
   dueIntents,
   emptyLedger,
   errorMarkerPath,
@@ -107,19 +105,6 @@ fs.writeFileSync(file, '{坏 json', 'utf8');
 assert.equal(loadIntents(file).intents.length, 0);
 
 fs.rmSync(dir, { recursive: true, force: true });
-
-// 心跳槽位
-{
-  const TZ = 'America/Toronto';
-  const atTz = (h, m) => Date.parse('2026-12-12T' + String(h).padStart(2, '0') + ':' + String(m).padStart(2, '0') + ':00-05:00');
-  assert.equal(heartbeatSlotAt(atTz(10, 5), undefined, 7, 30, 10, TZ), null);
-  assert.equal(heartbeatSlotAt(atTz(10, 30), undefined, 7, 30, 10, TZ), '10');
-  assert.equal(heartbeatSlotAt(atTz(10, 45), undefined, 7, 30, 10, TZ), null);
-  assert.equal(heartbeatSlotAt(atTz(7, 30), undefined, 7, 30, 10, TZ), null);
-  assert.equal(heartbeatSlotAt(atTz(9, 0), undefined, 7, 30, 10, TZ), null);
-  assert.equal(heartbeatSlotAt(atTz(21, 35), undefined, 7, 30, 10, TZ), '21');
-  assert.equal(slotKeyOf(atTz(15, 0), TZ), '2026-12-12 15');
-}
 
 const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'intents-test2-'));
 
