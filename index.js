@@ -66,6 +66,7 @@ import {
   saveIntents,
   snoozeIntent,
 } from './intents.js';
+import { createSettingsHandler, registerSettingsRoute } from './settings-api.js';
 
 const ROUTE_PREFIX = '/dsh-pet-7340';
 const DEFAULT_PET = 'main';
@@ -2459,10 +2460,220 @@ function installNotifyWatcher(ctx) {
   }, 'pet-link: 事件通知');
 }
 
+// ── 设置页（v2.0.0）：同源 HTTP 接口，和上面的工具共用同一份状态 ──────────────
+//
+// 界面在 client.js（注册到宿主设置页的 settings.section 插槽）；这里只负责给界面
+// 读状态、执行动作。所有写入都走工具已经在用的 saveTrio / saveHealth / saveEye /
+// updateState / pushBubble，不另立配置、不碰别的插件文件。
+
+/** 给界面看的完整快照。读不到的部分不抛错：把错误放进字段让界面显示。 */
+async function buildSettingsSnapshot(ctx, runtime) {
+  const now = Date.now();
+  const state = loadState();
+  const trio = trioState();
+  const health = healthState();
+  const eye = eyeState();
+  let sessions = [];
+  let sessionsError = '';
+  try {
+    const sc = ctx.get('sessionController');
+    if (sc && typeof sc.list === 'function') {
+      const listed = await sc.list({}, AbortSignal.timeout(5_000));
+      const items = Array.isArray(listed?.items) ? listed.items : [];
+      sessions = items
+        .filter((item) => item && typeof item.sessionId === 'string' && item.sessionId)
+        .slice(0, 20)
+        .map((item) => ({
+          sessionId: String(item.sessionId),
+          title: String(item.title ?? item.name ?? item.label ?? item.header?.title ?? '').replace(/\s+/g, ' ').trim().slice(0, 80),
+          updatedAt: Number(item.updatedAt) || 0,
+        }));
+    }
+  } catch (err) {
+    sessionsError = String(err?.message ?? err).slice(0, 160);
+  }
+  const pinned = String(state.pinSessionId || '');
+  const healthMuted = health.mutedUntil > now;
+  const eyeMuted = eye.mutedUntil > now;
+  return {
+    now,
+    version: pluginVersion(),
+    origin: resolveOrigin(ctx) || '',
+    stateFile: statePath(),
+    stateError: stateError || '',
+    timezone: 'America/Toronto',
+    runtime: {
+      lastError: runtime?.lastError || '',
+      lastTrio: runtime?.lastTrio || '',
+      lastEye: runtime?.lastEye || '',
+      lastNotebook: runtime?.lastNotebook || '',
+      lastKnock: runtime?.lastKnock || '',
+    },
+    trio: {
+      enabled: trio.enabled,
+      mode: trio.mode,
+      woken: trio.woken,
+      lastWakeAt: trio.lastWakeAt,
+      lastWakeText: trio.lastWakeText,
+      lastError: trio.lastError,
+      cursorCount: trio.cursorCount,
+    },
+    notify: {
+      enabled: notifyEnabled(),
+      sent: notifyRuntime.sent,
+      lastText: notifyRuntime.lastText,
+      lastAt: notifyRuntime.lastAt,
+      lastError: notifyRuntime.lastError,
+    },
+    health: {
+      enabled: health.enabled,
+      mutedUntil: health.mutedUntil,
+      muted: healthMuted,
+      nextAt: health.nextAt,
+      lastAt: health.lastAt,
+      lastText: health.lastText,
+      gridText: GRID_TEXT,
+      segmentText: segmentLabel(now),
+    },
+    eye: {
+      enabled: eye.enabled,
+      mutedUntil: eye.mutedUntil,
+      muted: eyeMuted,
+      nextAt: eye.enabled && !eyeMuted ? nextEyeSlotAt(now) : 0,
+      fired: eye.fired,
+      lastEyeAt: eye.lastEyeAt,
+      lastSaid: eye.lastSaid,
+      lastSkip: eye.lastSkip,
+      lastError: eye.lastError,
+      lastState: eye.lastState,
+      lastStateText: EYE_STATE_TEXT[eye.lastState] || '',
+      scheduleText: EYE_SCHEDULE_TEXT,
+    },
+    pinned,
+    pinnedFound: pinned ? sessions.some((item) => item.sessionId === pinned) : false,
+    sessions,
+    sessionsError,
+  };
+}
+
+/** 执行设置页发来的一个动作；语义与同名 pet_* 工具保持一致。 */
+async function runSettingsAction(ctx, runtime, action, payload) {
+  const now = Date.now();
+  switch (action) {
+    case 'trio.set': {
+      const mode = String(payload.mode ?? '').trim();
+      if (!['smart', 'all', 'off'].includes(mode)) throw new Error('三人行模式只能是 smart / all / off');
+      saveTrio({ mode, enabled: mode !== 'off' });
+      const said = mode === 'smart' ? '她叫我我才应' : mode === 'all' ? '她每说一句都叫醒我（会多花额度）' : '不叫醒，只记着';
+      return { message: `三人行已切到「${mode}」：${said}` };
+    }
+    case 'notify.set': {
+      const enabled = payload.enabled === true;
+      setNotifyEnabled(enabled);
+      return { message: enabled ? '事件提醒已开启' : '事件提醒已关闭（测试按钮仍可单独弹一条）' };
+    }
+    case 'notify.test': {
+      const text = '🔔 通知测试：以后我跑完一轮、出错或等你点确认时，就这么提醒你。';
+      const ok = await pushBubble(ctx, text, { force: true });
+      if (!ok) {
+        throw new Error('测试气泡没弹出去：' + (notifyRuntime.lastError || '大肥鱼可能睡着了，或暂时连不上她的端口'));
+      }
+      return { message: '测试气泡已发出，看看大肥鱼那边' };
+    }
+    case 'health.set': {
+      const enabled = payload.enabled === true;
+      if (!enabled) {
+        saveHealth({ enabled: false });
+        return { message: '健康提醒已关闭' };
+      }
+      // 与 pet_health on 一致：开的同时解除静音、重新排程；
+      // 界面上的「静音 2 小时」连眼睛一起停，所以这里也把眼睛的静音一并解掉。
+      saveHealth({ enabled: true, mutedUntil: 0, nextAt: 0 });
+      if (eyeState().mutedUntil > 0) saveEye({ mutedUntil: 0, lastCheckAt: 0 });
+      return { message: '健康提醒已开启，静音已解除' };
+    }
+    case 'health.test': {
+      const health = healthState();
+      if (!health.enabled) throw new Error('健康提醒关着，先打开再试');
+      if (health.mutedUntil > now) throw new Error('健康提醒正在静音中，先解除静音再试');
+      const said = await tickHealth(ctx, { force: true, ephemeral: true });
+      if (!said) throw new Error('没弹出去：大肥鱼可能睡着了、被锁着，或后台正好在忙，稍后再试');
+      return { message: `刚弹了一句：「${said}」` };
+    }
+    case 'health.mute': {
+      const until = now + 2 * 3600_000;
+      saveHealth({ mutedUntil: until, nextAt: nextSlot(until) });
+      saveEye({ mutedUntil: until });
+      return { message: '已静音 2 小时：健康提醒和眼睛都停了' };
+    }
+    case 'eye.set': {
+      const enabled = payload.enabled === true;
+      if (enabled) {
+        saveEye({ enabled: true, lastCheckAt: 0, mutedUntil: 0 });
+        return { message: '眼睛已开启，等下一拍看一眼' };
+      }
+      saveEye({ enabled: false });
+      return { message: '眼睛已关闭，不看屏幕了' };
+    }
+    case 'eye.now': {
+      const { said } = await eyeLookNow(ctx, '', DEFAULT_PET);
+      if (!said) throw new Error('她看了，但没说话');
+      return { message: `她看了一眼，说的是：「${said}」` };
+    }
+    case 'pin.set': {
+      const wanted = String(payload.sessionId ?? '').trim();
+      if (!wanted) throw new Error('先选一个会话');
+      const sc = ctx.get('sessionController');
+      let items = [];
+      if (sc && typeof sc.list === 'function') {
+        try {
+          const listed = await sc.list({}, AbortSignal.timeout(5_000));
+          items = (Array.isArray(listed?.items) ? listed.items : []).filter((x) => x && x.sessionId);
+        } catch {
+          /* 拿不到列表时按「不在列表」处理，不盲写 */
+        }
+      }
+      if (!items.some((x) => String(x.sessionId) === wanted)) {
+        throw new Error('这个会话不在当前列表里，可能已经被删了');
+      }
+      updateState((s) => {
+        s.pinSessionId = wanted;
+      });
+      if (String(loadState().pinSessionId || '') !== wanted) throw new Error('钉住会话写盘失败');
+      return { message: '已钉住这个会话：以后她的叫醒只投到这里' };
+    }
+    case 'pin.clear': {
+      updateState((s) => {
+        delete s.pinSessionId;
+      });
+      return { message: '已取消钉住：回到投给最近活动的会话' };
+    }
+    default:
+      throw new Error('未知动作：' + action);
+  }
+}
+
+/** 把设置页 API 挂到宿主 webServer；宿主没有 webServer 时静默跳过。 */
+function installSettingsUi(ctx, runtime) {
+  ctx.effect(() => {
+    const webServer = ctx.get('webServer');
+    if (!webServer || typeof webServer.register !== 'function') return undefined;
+    const handler = createSettingsHandler({
+      getSnapshot: () => buildSettingsSnapshot(ctx, runtime),
+      act: async (action, payload) => {
+        const result = await runSettingsAction(ctx, runtime, action, payload);
+        return { ...result, snapshot: await buildSettingsSnapshot(ctx, runtime) };
+      },
+    });
+    return registerSettingsRoute(webServer, handler) ?? undefined;
+  }, 'pet-link: 设置页接口');
+}
+
 export function apply(ctx) {
   migrateState();
   const runtime = startPetLinkLoop(ctx);
   installNotifyWatcher(ctx);
+  installSettingsUi(ctx, runtime);
 
   // ── pet_say：借它的嘴说话（不经过它的模型） ──────────────────────────────
   ctx.tools.register({

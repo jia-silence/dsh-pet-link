@@ -1,5 +1,14 @@
 # dsh-pet-link 变更清单（GPT 审查后修复）
 
+## 2.0.0（2026-12-21）
+
+- 新增设置页 GUI（自身插件，不 fork 宿主）：DSH **设置 → 大肥鱼连线**。`package.json` 增加 `dsh.client.platform: "web"` 与 `exports["./client"]`；新增 `client.js`，用 `window.__ModuleLoader__.load({ id: "dsh-pet-link", factory: (require) => … })` 懒加载，注册到宿主 `settings.section` 插槽（id `pet-link`、order 31、label「大肥鱼连线」）
+- 页面内容：顶部状态总览（三人行/事件提醒/健康提醒/眼睛）+ 最近错误横幅；三人行三选一（智能/全部/关闭）；事件提醒开关与「发一条测试气泡」；健康提醒开关、立刻试一条、静音 2 小时；眼睛开关与「现在看一眼」；钉住会话下拉选择/取消钉住；接线信息（版本、本机地址、状态文件、刷新时间）
+- 新增 `settings-api.js`：`createSettingsHandler`、`registerSettingsRoute`、`SETTINGS_ROUTE = '/dsh-pet-link'`、`API_PREFIX`、`MAX_BODY_BYTES = 64*1024`；`index.js` 新增 `buildSettingsSnapshot`、`runSettingsAction`、`installSettingsUi`，通过宿主 `webServer.register({ kind:'prefix', path:'/dsh-pet-link', handler })` 挂载 `GET /dsh-pet-link/api/state` 与 `POST /dsh-pet-link/api/action`。动作白名单：`trio.set`、`notify.set`、`notify.test`、`health.set`、`health.test`、`health.mute`、`eye.set`、`eye.now`、`pin.set`、`pin.clear`
+- 界面与 13 个工具读写同一份插件状态与同一套函数；切换即时生效，无需重启。GUI 不新增任何导出/持久化格式，不改 `pet-link.state.json` 结构
+- 样式：自带 `pl-` 前缀 CSS，用 `--dsw-alias-*` 变量适配明暗主题；主色按钮/开关用固定蓝色 `--pl-accent` + 白字/白滑块（DSH 暗色主题的 `--dsw-alias-brand-primary` 是浅色，不能直接当填充底色配白字）；`useStyle` 在样式已存在时更新 `textContent`，支持重载热更新
+- 版本 1.9.0 → 2.0.0；工具数不变（13）；实机验证通过（设置页能读、开关切换 POST 成功并恢复原值）；`test-intents.mjs` 回归通过
+
 ## 1.9.0（2026-12-18）
 
 - 大肥鱼的眼睛 `pet_eye` 与小鲸心跳同拍：不再按分钟间隔，固定心跳五拍 00:30 / 08:30 / 12:30 / 16:30 / 20:30（America/Toronto，±10 分钟窗口，与 dsh-whale-pulse 的 HEARTBEAT_SLOTS / HEARTBEAT_MINUTE / HEARTBEAT_WINDOW_MIN 一致），每拍最多看一眼（`state.eye.lastSlotKey` 去重）
