@@ -1183,10 +1183,10 @@ async function captureScreen() {
 }
 
 /** 截一张屏发给它的模型，让它用自己的嘴描述看到了什么。 */
-async function lookAndTalk(ctx, petId, hint = '') {
+async function lookAndTalk(ctx, petId, description = '') {
   const shot = await captureScreen();
-  const extra = hint ? `（重点看：${hint}）` : '';
-  const text = `主人让我瞄一眼屏幕${extra}，我就随口说说画面上有什么、主人在忙什么。别猜太细。（提醒：屏幕上那个蓝紫色长发、白女仆装、圆眼镜的鲸鱼娘就是我自己。）`;
+  // 只发截图 + 调用方（小鲸）给的描述，不再套固定模板，避免大肥鱼把模板当成主人的指令。
+  const text = String(description ?? '').trim() || '看看这张屏幕截图。';
   const data = await callPet(ctx, {
     method: 'POST',
     path: '/chat',
@@ -1425,6 +1425,7 @@ function eyeState() {
     lastState: typeof eye.lastState === 'string' ? eye.lastState : '',
     mutedUntil: Number(eye.mutedUntil) || 0,
     fired: Number(eye.fired) || 0,
+    auto: eye.auto !== false,
   };
 }
 
@@ -1545,7 +1546,7 @@ async function screenshotGuard({ allowVideo = false } = {}) {
 /** 到点了才探：先问环境，过了闸门才截图+生成。平时几乎零开销。 */
 async function eyeTick(ctx, runtime) {
   const eye = eyeState();
-  if (!eye.enabled) return false;
+  if (!eye.enabled || !eye.auto) return false;
   const now = Date.now();
   if (eye.mutedUntil > now) return false;
   const slotKey = eyeSlotAt(now);
@@ -1557,7 +1558,7 @@ async function eyeTick(ctx, runtime) {
   if (runtime) await pollWhisper(ctx, runtime, true).catch(() => {});
   // 等待期间可能被关了/静音了：重新读一次再决定
   const eyeNow = eyeState();
-  if (!eyeNow.enabled || eyeNow.mutedUntil > Date.now()) return false;
+  if (!eyeNow.enabled || !eyeNow.auto || eyeNow.mutedUntil > Date.now()) return false;
   saveEye({ lastCheckAt: now });
 
   let probe;
@@ -1579,11 +1580,8 @@ async function eyeTick(ctx, runtime) {
   const title = String(probe.foreground.title).replace(/\s+/g, ' ').trim().slice(0, 50);
   const where = EYE_STATE_TEXT[kind.state] ?? '主人在用电脑';
   try {
-    const { said, imageBytes } = await lookAndTalk(
-      ctx,
-      DEFAULT_PET,
-      `${where}（前台窗口「${title}」）。这是没人追问时你自己看一眼，简短一两句就行。`,
-    );
+    const description = `${where}，前台窗口「${title}」。`;
+    const { said, imageBytes } = await lookAndTalk(ctx, DEFAULT_PET, description);
     saveEye({
       lastEyeAt: Date.now(),
       lastSlotKey: slotKey,
@@ -1609,8 +1607,9 @@ async function eyeLookNow(ctx, hint = '', petId = DEFAULT_PET) {
   // 点名要看也走统一闸门：探测失败不再「硬截」，会议/视频/静音/关闭一律拒绝
   const { probe } = await screenshotGuard();
   const title = String(probe.foreground.title).replace(/\s+/g, ' ').trim().slice(0, 50);
-  const extra = [title ? `主人正在用「${title}」` : '', hint].filter(Boolean).join('，');
-  const { said, imageBytes } = await lookAndTalk(ctx, petId, extra);
+  // hint 是小鲸自己的描述，原样发给大肥鱼；没给 hint 时才退回到前台窗口这一句事实描述。
+  const description = hint.trim() || (title ? `屏幕上当前前台窗口是「${title}」。` : '');
+  const { said, imageBytes } = await lookAndTalk(ctx, petId, description);
   saveEye({ lastEyeAt: Date.now(), lastSaid: said, lastSkip: '', lastError: '', fired: eyeState().fired + 1 });
   return { said, imageBytes };
 }
@@ -1716,7 +1715,10 @@ async function tickIntents(ctx, runtime, lifeSignal) {
       if (runtime) runtime.lastIntent = '账本不可用（' + ledger.loadError + '），这轮不唤醒';
       return;
     }
-    const due = dueIntents(ledger, { now: now0, wakesToday: 0, dailyBudget: HEARTBEAT_DAILY_BUDGET });
+    // 小鲸自己的心愿（owner=xiaojing）归 dsh-whale-pulse 的心愿拍管（投进「小鲸心跳」专用会话）；
+    // 这里只处理大肥鱼/其他的条目，避免同一条到期时被两个插件各叫醒一次。
+    const due = dueIntents(ledger, { now: now0, wakesToday: 0, dailyBudget: HEARTBEAT_DAILY_BUDGET, limit: 10 })
+      .filter((x) => x && x.owner !== 'xiaojing');
     if (!due.length) return;
     const it = due[0];
     // 0) 先确认会话空闲、冷却没过：忙会话/刚叫过都不扣预算（P1-02 / P1-03）
@@ -2137,7 +2139,7 @@ function buildKnockContext(now, sessions) {
   } catch {
     /* ignore */
   }
-  lines.push('现在要不要叫小鲸？按约定的两种格式之一回答。');
+  lines.push('现在要不要叫小鲸？想看她看一眼屏幕/想主动跟她说话/想随便聊聊都算数；按约定的两种格式之一回答。');
   return lines.join('\n');
 }
 
@@ -2152,7 +2154,8 @@ function buildKnockSystem(persona) {
 你的回复只分两种，必须严格照格式：
 A. 想找她：回复的第一行行首原样写【叫小鲸】（前面不加任何字和空格），第二行起写你要对小鲸说的话；用你平时说话的口吻，把事情说清楚，一般两三句，最多 150 字。
 B. 不想找：整条回复只写「不敲」两个字，别写别的。
-只有真有由头才敲：主人交代的事要小鲸搭把手、你这边出了岔子或想请她帮忙、小鲸那边的事想接一句、攒到了值得给她看的新发现、想跟她商量个事。只是日常嘀咕、没话找话，就不敲。参考你自己定的节奏：白天主人在学习时大约 1.5～2 小时一次，不密集；深夜主人睡下后真有新东西才敲，一晚最多一次；刚敲过没多久就别连敲，除非真着急。`
+现在敲门的范围更宽了，这些都可以敲：想看看截图、确认当下电脑屏幕是什么状态（直接跟小鲸说，请她拍一张或看一眼，说清你想确认什么）；想主动跟小鲸说话；没什么正事、就是想随便聊聊——没话找话也算，不用憋着。原来的由头也照样算数：主人交代的事要小鲸搭把手、你这边出了岔子或想请她帮忙、小鲸那边的事想接一句、攒到了值得给她看的新发现、想跟她商量个事。
+参考你自己的节奏：白天主人在学习时大约 1.5～2 小时一次，不密集；深夜主人睡下后也照样可以随便聊聊，一晚最多一次；刚敲过没多久就别连敲，除非真着急。实在不想找她，才回「不敲」。`
   );
 }
 
@@ -2655,18 +2658,23 @@ async function runSettingsAction(ctx, runtime, action, payload) {
 
 /** 把设置页 API 挂到宿主 webServer；宿主没有 webServer 时静默跳过。 */
 function installSettingsUi(ctx, runtime) {
-  ctx.effect(() => {
-    const webServer = ctx.get('webServer');
-    if (!webServer || typeof webServer.register !== 'function') return undefined;
-    const handler = createSettingsHandler({
-      getSnapshot: () => buildSettingsSnapshot(ctx, runtime),
-      act: async (action, payload) => {
-        const result = await runSettingsAction(ctx, runtime, action, payload);
-        return { ...result, snapshot: await buildSettingsSnapshot(ctx, runtime) };
-      },
-    });
-    return registerSettingsRoute(webServer, handler) ?? undefined;
-  }, 'pet-link: 设置页接口');
+  // webServer 是可选服务，冷启动时可能在本插件 apply 之后才就绪。
+  // 只在 apply 时 ctx.get 一次会在竞态下静默跳过，设置页就一直 404；
+  // 用 ctx.inject 声明依赖，服务就绪（或热重载）后再挂路由。
+  ctx.inject(['webServer'], (sub) => {
+    sub.effect(() => {
+      const webServer = sub.get('webServer');
+      if (!webServer || typeof webServer.register !== 'function') return undefined;
+      const handler = createSettingsHandler({
+        getSnapshot: () => buildSettingsSnapshot(ctx, runtime),
+        act: async (action, payload) => {
+          const result = await runSettingsAction(ctx, runtime, action, payload);
+          return { ...result, snapshot: await buildSettingsSnapshot(ctx, runtime) };
+        },
+      });
+      return registerSettingsRoute(webServer, handler) ?? undefined;
+    }, 'pet-link: 设置页接口');
+  });
 }
 
 export function apply(ctx) {
@@ -3198,17 +3206,17 @@ export function apply(ctx) {
   ctx.tools.register({
     name: 'pet_eye',
     description:
-      '管大肥鱼自己的「眼睛」：和小鲸心跳同拍（00:30 / 08:30 / 12:30 / 16:30 / 20:30，America/Toronto，±10 分钟窗口），每拍最多自己瞄一眼屏幕，看完由它自己随意说一两句，不推进会话；这样你和大肥鱼会在同一拍知道屏幕上的内容。主人在开会/上网课/看视频或锁屏时不看不吭声。pet_health 的 mute 会连它一起静音 2 小时。action=status 看状态与上次结果；now/test 立刻看一次（跳过时间闸门，仍避开会议/视频）；on/off 开关（on 解除静音）。',
+      '管大肥鱼自己的「眼睛」：主动定时看屏已关闭（auto=false，不再按五拍自动瞄屏），保留手动 now/test 功能：小鲸在协作或答疑时把屏幕截图连同自己的描述（hint）发给大肥鱼看，配文只发截图+小鲸描述，不再套固定模板。主人在开会/上网课/看视频或锁屏时仍拒绝截屏。pet_health 的 mute 会连它一起静音 2 小时。action=status 看状态与上次结果；now/test 手动看一次（跳过时间闸门）；on/off 开关；auto-on/auto-off 开关主动定时看屏。',
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
         action: {
           type: 'string',
-          enum: ['status', 'now', 'test', 'on', 'off'],
+          enum: ['status', 'now', 'test', 'on', 'off', 'auto-on', 'auto-off'],
           description: '默认 status。',
         },
-        hint: { type: 'string', description: '仅 now/test 用：要它重点看什么（不超过 120 字）。' },
+        hint: { type: 'string', description: '仅 now/test 用：小鲸要附在截图旁边的描述（不超过 120 字），会原样作为配文发给大肥鱼。' },
         pet: { type: 'string', description: '桌宠 id，默认 main。' },
       },
     },
@@ -3222,6 +3230,7 @@ export function apply(ctx) {
           scheduleText: { type: 'string' },
           nextAtText: { type: 'string' },
           fired: { type: 'integer' },
+          auto: { type: 'boolean' },
           lastSaid: { type: 'string' },
           lastSkip: { type: 'string' },
           lastError: { type: 'string' },
@@ -3235,6 +3244,7 @@ export function apply(ctx) {
           'scheduleText',
           'nextAtText',
           'fired',
+          'auto',
           'lastSaid',
           'lastSkip',
           'lastError',
@@ -3245,7 +3255,7 @@ export function apply(ctx) {
       },
       render: textRenderer((v) =>
         [
-          `眼睛：${v.enabled ? '开' : '关'}｜${v.scheduleText}｜下一次 ${v.nextAtText}｜累计 ${v.fired} 次`,
+          `眼睛：${v.enabled ? '开' : '关'}｜主动看屏：${v.auto ? '开' : '关（手动 now/test 可用）'}｜${v.scheduleText}｜下一次 ${v.nextAtText}｜累计 ${v.fired} 次`,
           v.mutedUntilText ? `静音到 ${v.mutedUntilText}` : '',
           v.lastSaid ? `上次看到：「${v.lastSaid}」` : '',
           v.lastSkip ? `上次跳过：${v.lastSkip}` : '',
@@ -3268,6 +3278,10 @@ export function apply(ctx) {
         saveEye({ enabled: true, lastCheckAt: 0, mutedUntil: 0 });
       } else if (action === 'off') {
         saveEye({ enabled: false });
+      } else if (action === 'auto-on') {
+        saveEye({ auto: true });
+      } else if (action === 'auto-off') {
+        saveEye({ auto: false });
       } else if (action === 'now' || action === 'test') {
         const hint = String(args.hint ?? '').slice(0, 120);
         const { said: own } = await eyeLookNow(ctx, hint, petIdOf(args.pet));
@@ -3276,15 +3290,16 @@ export function apply(ctx) {
       }
       const eye = eyeState();
       const muted = eye.mutedUntil > Date.now();
-      const nextAt = eye.enabled && !muted
+      const nextAt = eye.enabled && eye.auto && !muted
         ? nextEyeSlotAt()
         : 0;
       return {
         ok: true,
         enabled: eye.enabled,
-        scheduleText: EYE_SCHEDULE_TEXT,
-        nextAtText: nextAt ? fmt(nextAt) : muted ? '（静音中）' : '（关着）',
+        scheduleText: eye.auto ? EYE_SCHEDULE_TEXT : '主动看屏已关闭（手动 now/test 保留）',
+        nextAtText: nextAt ? fmt(nextAt) : muted ? '（静音中）' : !eye.enabled ? '（关着）' : '（主动看屏已关）',
         fired: eye.fired,
+        auto: eye.auto,
         lastSaid: eye.lastSaid,
         lastSkip: eye.lastSkip,
         lastError: eye.lastError,

@@ -1,5 +1,29 @@
 # dsh-pet-link 变更清单（GPT 审查后修复）
 
+## 2.2.0（2026-12-23）
+
+- 功能分离：多 QQ 机器人私聊 / 群聊 / 伙伴 bot @ 通道拆到独立插件 `dsh-qq-bots`；本插件移除 `qq-bridge.js` 与 `pet_qq_send` 工具，只保留桌宠桥接、三人行、手账、提醒与眼睛
+- 设置页、13 个 `pet_*` 工具与状态文件 `dsh-pet-link.state.json` 保持不变，升级后原有接线继续可用
+- 文档重写：`README.md`（中文）与 `README.en.md`（英文）只保留「功能简介 / 功能」和「如何安装和卸载 / Install and uninstall」两部分；补齐英文 README 到 npm `files`
+
+## 2.1.2（2026-12-23）
+
+- 修复「设置 → 大肥鱼连线」偶发 `拿不到连线状态接口：HTTP 404`：`installSettingsUi()` 原先只在 apply 时 `ctx.get('webServer')` 一次，冷启动若 webServer 尚未就绪就静默跳过，路由从未挂上；改为 `ctx.inject(['webServer'], …)`，等服务就绪（或热重载）后再注册前缀路由
+- 版本 2.1.1 → 2.1.2
+
+## 2.1.1（2026-12-23）
+
+- 扩大「主动敲门」的由头：`buildKnockSystem()` 与敲门上下文末尾提示改为——想看截图确认当前电脑屏幕状态（叫小鲸拍一张/看一眼）、想主动跟小鲸说话、想随便聊聊（没话找话）都算数；原有正事/求助/新发现/商量等由头保留
+- 同步更新 `D:\DSH_DATA\大肥鱼\main-config.jsonc` 的 `whisperPrompt` 敲门规则（去掉「没话找话就不敲」限制，加入看屏/主动说话/闲聊）
+- 判断周期（45 分钟一次、两次敲醒至少隔 20 分钟）不变；README 更新；版本 2.1.0 → 2.1.1
+
+## 2.1.0（2026-12-23）
+
+- `pet_eye` 主动定时看屏默认关闭：`eyeState()` 增加 `auto`（缺省 true 兼容旧状态），`eyeTick()` 在 `auto === false` 时直接跳过五拍自动瞄屏；`enabled` 与手动 `now/test` 保持可用
+- `pet_eye` 新增 `auto-on` / `auto-off` 动作与状态输出 `auto`；关闭时 status 显示「主动看屏：关（手动 now/test 可用）」、下一次显示「（主动看屏已关）」
+- 修复截图配文：`lookAndTalk()` 不再套「主人让我瞄一眼屏幕…别猜太细…」模板，只发截图 + 调用方给的描述（`hint`）；`eyeLookNow()` 有 hint 时原样发送（不再拼「主人正在用…」前缀），无 hint 时退回一句前台窗口事实描述
+- 版本 2.0.0 → 2.1.0；状态文件设置 `eye.auto: false`，主动看屏已关
+
 ## 2.0.0（2026-12-21）
 
 - 新增设置页 GUI（自身插件，不 fork 宿主）：DSH **设置 → 大肥鱼连线**。`package.json` 增加 `dsh.client.platform: "web"` 与 `exports["./client"]`；新增 `client.js`，用 `window.__ModuleLoader__.load({ id: "dsh-pet-link", factory: (require) => … })` 懒加载，注册到宿主 `settings.section` 插槽（id `pet-link`、order 31、label「大肥鱼连线」）

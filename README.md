@@ -1,149 +1,34 @@
 # dsh-pet-link
 
-把桌宠「大肥鱼」（[dsh-pet](https://github.com/wqty123/dsh-pet)）接进 DSH：主 agent 能指挥它，它也能主动回来找主 agent。
+[English](README.en.md) · 当前版本 2.2.0
 
-不 fork dsh-pet，只用它的 HTTP API 和 `petApi7340` 扩展点。当前版本 2.0.0，历史变更见 [CHANGELOG.md](CHANGELOG.md)。
+## 功能简介
 
-## 安装
+把桌宠「大肥鱼」接进 DSH：不 fork 桌宠本体，只通过它的 HTTP API 和扩展点，让主 agent 能指挥它，它也能主动回来找主 agent。
 
-这是个 DSH bundle：装进 profile 后，`cordis.patch.yml` 会把 `pet-link` 编进加载项。首次安装或改了插件代码后，重启 DSH 生效。
+- **13 个 agent 工具**：`pet_say`（弹气泡）、`pet_chat`（走人设与记忆的对话）、`pet_state`、`pet_inbox`、`pet_journal`、`pet_trio`（三人行模式）、`pet_pin`（钉住目标会话）、`pet_ring`（验证反向投递）、`pet_intent`（心愿账本）、`pet_health`（健康提醒）、`pet_eye`（看屏）、`pet_notify`（宿主事件气泡）、`pet_link_info`（排障）。
+- **反向唤醒与三人行**：读取桌宠的新回复，按 `smart`（只投 `【叫小鲸】`）/ `all` / `off` 投递给主 agent；支持钉会话、冷却与防重复。
+- **手账、日记与主动敲门**：解析桌宠回复里的待办 / 笔记 / 完成指令；维护它的事件日记；在满足条件时带上下文主动来找主 agent。
+- **设置页 GUI**：DSH「设置 → 大肥鱼连线」里可以切换三人行、事件提醒、健康提醒、眼睛、钉住会话，并查看最近错误。
+- **已拆分**：多 QQ 机器人通道由独立插件 [dsh-qq-bots](https://github.com/jia-silence/dsh-qq-bots) 负责，本插件不再带 QQ。
 
-## 设置页 GUI（2.0.0 新增）
+## 如何安装和卸载
 
-打开 DSH **设置 → 大肥鱼连线**（左侧导航里的「大肥鱼连线」）。页面和 13 个工具共用同一份状态，点一下即时生效，不用重启：
+**安装**
 
-- 顶部状态总览：三人行模式与累计叫醒次数、事件提醒开关与本次启动已弹条数、健康提醒下一次时间、眼睛下一拍；最近错误会标红。
-- **三人行**：智能 / 全部 / 关闭三选一，显示累计叫醒、最近叫醒时间、对话游标和最近叫醒内容。
-- **事件提醒**：开关；发一条测试气泡（绕过开关直接弹）。
-- **健康提醒**：开关、立刻试一条、静音 2 小时（连眼睛一起停）；显示当前时段、下一次、上次提醒和上次气泡原文。
-- **眼睛**：开关、现在看一眼（真实截屏并唤醒她的模型，可能需要几秒）；显示下一拍、上次结果与上次看到的内容。
-- **钉住的会话**：从可选会话里选一个钉住，或取消钉住；显示当前目标会话与是否已钉住。
-- **接线信息**：版本、本机地址、状态文件路径、状态文件是否异常、刷新时间。
+1. 准备 DSH 桌面端（本版面向 0.3.x）和已安装的 dsh-pet 桌宠插件；看屏功能需要本机有可用的 Python。
+2. 克隆到本地并安装依赖（本插件无第三方 npm 依赖，克隆即可）：
 
-实现方式（不 fork 宿主）：`package.json` 声明 `dsh.client.platform = "web"` 并导出 `./client`；`client.js` 以 `window.__ModuleLoader__.load` 懒加载工厂注册到宿主的 `settings.section` 插槽（id `pet-link`，order 31，标签「大肥鱼连线」）。`index.js` 通过宿主 `webServer` 挂同源路由 `GET /dsh-pet-link/api/state` 与 `POST /dsh-pet-link/api/action`，由 `settings-api.js` 只做路由和 JSON 收发；动作白名单：`trio.set`、`notify.set`、`notify.test`、`health.set`、`health.test`、`health.mute`、`eye.set`、`eye.now`、`pin.set`、`pin.clear`。页面只渲染在宿主设置面板内，样式用 `--dsw-alias-*` 设计变量适配明暗主题，不改动面板外的界面（只在 `<head>` 插入自己的一份 `<style>`）。
+   ```powershell
+   git clone https://github.com/jia-silence/dsh-pet-link.git
+   ```
 
-## 工具（13 个）
+3. 在 DSH 的插件管理里把这个本地目录作为 bundle 安装并启用；手工方式是在 profile 目录的 `package.json` 的 `dependencies` 里加入
+   `"dsh-pet-link": "file:D:/你的路径/dsh-pet-link"`，并让该 bundle 处于启用状态。
+4. 重启 DSH。启动后应能看到 13 个 `pet_*` 工具和设置页「大肥鱼连线」。
 
-| 工具 | 用途 |
-|---|---|
-| `pet_say` | 让它弹个气泡说一句（最多 500 字；不走它的模型，不写对话记忆） |
-| `pet_chat` | 真正聊一句（最多 2000 字；走它的人设、记忆和模型，回复写进 `memory.json`） |
-| `pet_state` | 看它睡着还是醒着、气泡里在说什么、在做什么动作 |
-| `pet_inbox` | 翻它那边的聊天记录，默认只给上次读过之后的新消息 |
-| `pet_journal` | 读它的事件日记（`read`）、替它记一条（`add`）、查文件位置（`path`） |
-| `pet_trio` | 三人行模式：`status` / `smart` / `all` / `off` |
-| `pet_pin` | 钉住叫醒和投递的目标会话：`status` / `pin` / `clear` |
-| `pet_ring` | 模拟点菜单叫小鲸，验证反向通道；绕过投递冷却 |
-| `pet_intent` | 自主待办账本：`add` / `list` / `done` / `abandon` / `snooze` / `reset` |
-| `pet_health` | 健康提醒：`status` / `test` / `on` / `off` / `mute` |
-| `pet_eye` | 它的眼睛：`status` / `now` / `test` / `on` / `off`；`now` / `test` 可带 `hint` |
-| `pet_notify` | 宿主事件气泡：`status` / `on` / `off` / `test` |
-| `pet_link_info` | 排障：版本、端口、可选会话、健康提醒、手账 / 敲门最近状态、错误、状态文件 |
+**卸载**
 
-## 三人行与反向投递
-
-- **对话回复**：读 `memory.json` 里新增的 assistant 消息。`smart`（默认）只投开头带 `【叫小鲸】` 的回复；`all` 每一条 assistant 回复都投（90 秒合并一次）；`off` 都不投。
-- **碎碎念**：见下一节。只有开头带 `【叫小鲸】` 的才投，`all` 模式也不例外。
-- 叫醒标记必须写在**开头**：`【叫小鲸】`、`〔叫小鲸〕`、`[叫小鲸]` 都认，写在句子中间不算。
-- 默认投到 `pet_pin` 钉住的会话；没钉或钉子那个会话不在了，就投最近活动的会话。
-- 对话回复和碎碎念发现目标会话正在跑一轮（或输入框里有排队消息）时先不硬塞，游标不推进，等下一轮再递。
-- 各类自动投递共用 90 秒冷却；同一句话在两条通道之间 10 分钟内只投一次。首次启动只锚定，不补投旧消息。
-
-## 碎碎念
-
-碎碎念由 dsh-pet 自己生成，只写 `/state` 的气泡、不进 `memory.json`。本插件每 5 秒看一次：
-
-- 新的一句开头带 `【叫小鲸】` 才投给主 agent；同一句 10 分钟内只投一次，不会两条路各投一遍。
-- 新的一句里带手账指令的话，不管叫不叫小鲸都会替它记账。
-
-## 手账（待办 / 笔记 / 完成）
-
-大肥鱼在回复或碎碎念里单独起一行写指令，插件替它写进 dsh-pet 面板的待办 / 笔记：
-
-```text
-【待办】明天 9 点前把作业交了
-【笔记】面试准备：把项目经历整理好
-【完成】作业
-```
-
-- `【笔记】标题：正文` 可以带正文；一段话最多处理 5 条。
-- `【完成】关键词` 按包含匹配第一条未完成待办并勾掉；没匹配到就记一笔 `missed` 跳过。
-- 写失败不推进游标，下一轮会重试。
-
-## 日记
-
-它自己的事件日记，和 `memory.json` 同目录（通常是 `$DSH_HOME/dsh-pet/journal.jsonl`），一行一条 JSON：
-
-- `kind`：`event`（命中情绪 / 事件词）、`talk`（闲聊）、`anchor`（它的自我定位，永久保留）。
-- 每轮对话后自动记一行；主动敲门、成功叫醒的碎碎念也会记一条 `talk`。
-- 每次对话前注入最近的 12 条 `event` + 4 条 `talk`（外加 `anchor`）。
-- 总共最多留 600 行，超出从头裁掉旧条目。
-
-让它用上日记，在 `$DSH_HOME/dsh-pet/main-config.jsonc` 里加：
-
-```jsonc
-"memory": { "provider": "pet-link-journal" }
-```
-
-## 主动敲门
-
-插件每 45 分钟自己判断一次「现在要不要主动找小鲸」，不是每次都会敲：
-
-- 用宿主的默认模型跑一轮（无工具），system 是大肥鱼的人设；上下文包括当前时间（America/Toronto）、最近 5 个会话标题和时间、它最近的日记和对话、未完成待办、笔记标题、小鲸没结的意图。
-- 回复第一行行首原样写 `【叫小鲸】` 才算想找，正文最多 300 字，投进会话并记一条日记；回「不敲」或格式不对只更新状态，不打扰任何人。
-- 这次判断的回复不写 `memory.json`、不占气泡。即使目标会话正在跑也会先判断，投递受共用的 90 秒冷却约束。
-- 首次启动只排期，45 分钟后才有第一次判断；两次敲醒至少隔 20 分钟；生成或投递失败 5 分钟后重试。
-- 最近一次结果看 `pet_link_info` 里的 `lastKnock`。
-
-## 健康提醒
-
-固定钟点制，每小时 `:00` 和 `:40` 弹一句，夜里也不停，但最近 3 小时没有任何会话活动就不打扰：
-
-- 00–08 半夜池（催睡 + 关心）、08–20 白天池（休息 + 活动）、20–24 夜间池（收工 + 关系），各池内容轮换。
-- 只弹气泡，不走模型，不花生成额度。
-- `pet_health mute` 静音 2 小时，并连眼睛一起停；`pet_eye on` 可单独恢复眼睛，`pet_health on` 会顺带解除健康提醒的静音。
-
-## 眼睛（`pet_eye`）
-
-固定五拍：**00:30 / 08:30 / 12:30 / 16:30 / 20:30**（America/Toronto，窗口 ±10 分钟）。每拍最多自己瞄一眼屏幕，看完由它自己的模型随意说一两句，不推进会话。
-
-- 1.9.0 起不再按分钟间隔，也没有 `interval` 参数；这五拍原本与小鲸心跳一致，但 dsh-whale-pulse 0.4.0 起小鲸心跳改为每天两拍（12:30 / 20:30），大肥鱼眼睛的拍点暂未跟着改。
-- 开会、上网课或共享屏幕、看视频、锁屏、关闭或静音时都不看也不吭声。
-- `pet_eye now` / `test` 立即看一次（跳过钟点闸门，仍避开会议 / 视频）；`hint` 最多 120 字。
-
-## 意图账本（`pet_intent`）
-
-给自己或大肥鱼记的「到点要做」清单，存在 `$DSH_HOME/dsh-pet/intents.json`：
-
-- `owner` 可选 `xiaojing`（默认）或 `dafeiyu`；`due` 支持 ISO、`YYYY-MM-DD HH:mm`（Toronto 时间）、`+2h` / `+30m` / `+1d`。
-- 插件后台每 60 秒查一次，到点的条目会叫醒会话处理；23:00–08:00 不自动叫。
-- 同一条 24 小时内只叫一次；每天自动唤醒有预算上限（默认 18 次，与心跳原预算口径一致）；目标会话忙时先跳过，投递失败按 10 分钟 / 1 小时 / 6 小时退避，重试 3 次仍失败记为 `failed`。
-- 账本损坏时工具会报错，确认后可用 `action=reset` 人工重置；操作日志在同目录 `intents.log`。
-
-## 事件通知（`pet_notify`）
-
-监听宿主事件，在它屏幕上弹个小气泡：回合跑完、出错、输出被截断、等你确认权限或回答问题。子代理会话不提醒。只弹气泡，不经过它的模型、不写记忆、不耗生成额度。默认开；`test` 绕过开关直接试一条。
-
-## 文件与状态
-
-- 运行代码：`index.js`（插件入口、各循环与设置接口的动作处理）、`client.js`（设置页 GUI）、`settings-api.js`（设置页同源 HTTP 路由）、`intents.js`（意图账本）、`schedule.js`（健康钟点）、`probe.py`（只读探测前台窗口 / 输入状态）、`capture.py`（截屏）、`cordis.patch.yml`（bundle 补丁）。
-- dsh-pet 数据目录默认 `$DSH_HOME/dsh-pet/`：读 `memory.json`、`main-config.jsonc`、`journal.jsonl`、`todos.json`、`notes.json`、`intents.json`；写 `journal.jsonl`、`intents.json`、`intents.log`，以及手账通过它的 HTTP API 落盘。
-- 本插件运行状态：profile 目录下的 `dsh-pet-link.state.json`（三人行游标、眼睛、健康、敲门、通知开关、钉住的会话等），由 `pet_link_info` 给出实际路径。
-
-## 常见问题
-
-**改了插件代码不生效？** → 重启 DSH，或在插件管理里把 dsh-pet-link 关掉再打开重载。只想改三人行、提醒、眼睛、钉住会话这些设置，直接用设置页或对应工具即可，即时生效。
-
-**它说了 `【叫小鲸】` 但我没收到？** → 先看 `pet_trio` 是不是 `off`、标记是不是在开头、钉住的会话是否还在；目标会话正忙时消息会等下一轮。`pet_link_info` 能看到当前会话、最近错误和投递状态。
-
-**主动敲门一直没动静？** → 首次启动要等 45 分钟才判断第一次；宿主拿不到默认模型时会失败，结果记在 `pet_link_info.lastKnock`。它也可能只是判断后回了「不敲」。
-
-**眼睛不动？** → 看 `pet_eye status` / `pet_link_info` 有没有被静音或报错；会议、视频、锁屏和最近 3 小时无人活动时跳过是正常行为。
-
-## 测试
-
-`node test-intents.mjs` 跑意图账本自测（账本读写在临时目录，跑完即删）。设置页的读取/切换动作（`GET /dsh-pet-link/api/state`、`POST /dsh-pet-link/api/action`）与其余工具、定时行为依赖 DSH、dsh-pet 运行环境，需实机验证。
-
-## License
-
-MIT
+1. 在 DSH 插件管理里停用并移除 `dsh-pet-link`（手工安装则从 profile 的 `dependencies` / bundle 列表里去掉），重启 DSH。
+2. 删除克隆下来的插件目录。
+3. 可选：删除 `<profile>/dsh-pet-link.state.json` 以清掉本插件的运行状态；该文件含钉住会话、提醒统计等，不含账号密钥。
