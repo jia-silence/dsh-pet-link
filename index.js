@@ -249,6 +249,45 @@ async function callPet(ctx, { method, path, query, body, timeoutMs = 15_000, sig
   return data;
 }
 
+/**
+ * 把大肥鱼的主动敲门交给同进程的 dsh-qq-bots：用它自己的 QQ 机器人在三人小群里
+ * 真 @小鲸。走宿主已认证的本机路由（和设置页同一套 launch-token → cookie），
+ * 不经过小鲸的 DSH 会话，也不写两份。QQ 不可用时直接抛错，由 tickKnock 记账，不静默双投。
+ */
+async function sendKnockToQqGroup(ctx, text, signal) {
+  const origin = resolveOrigin(ctx);
+  if (!origin) throw new Error('敲门：webServer 服务不可用，拿不到本机端口');
+  const headers = { 'content-type': 'application/json' };
+  let cookie = null;
+  try {
+    cookie = await getAuthCookie(ctx, origin);
+  } catch {
+    /* 换不到就匿名请求，让 401 显式报出来 */
+  }
+  if (cookie) headers.cookie = cookie;
+  const res = await fetch(`${origin}/dsh-qq-bots/api/group-proactive`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ text }),
+    redirect: 'error',
+    signal: combineSignals(25_000, signal),
+  });
+  const raw = await res.text();
+  let data = null;
+  if (raw) {
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      throw new Error(`敲门：QQ 群接口应答不是 JSON（HTTP ${res.status}）：${raw.slice(0, 160)}`);
+    }
+  }
+  if (!res.ok || !data || data.ok !== true) {
+    const detail = data && typeof data.error === 'string' ? data.error : raw.slice(0, 200) || `HTTP ${res.status}`;
+    throw new Error(`敲门：${detail}`);
+  }
+  return data;
+}
+
 const textRenderer = (format) => (_args, value) => [{ type: 'text', text: format(value) }];
 
 const sleep = (ms, signal) =>
@@ -2139,7 +2178,7 @@ function buildKnockContext(now, sessions) {
   } catch {
     /* ignore */
   }
-  lines.push('现在要不要叫小鲸？想看她看一眼屏幕/想主动跟她说话/想随便聊聊都算数；按约定的两种格式之一回答。');
+  lines.push('现在要不要叫小鲸？想看她看一眼屏幕/想主动跟她说话/想随便聊聊都算数。你的回答会作为 QQ 群消息发给她；按约定的两种格式之一回答。');
   return lines.join('\n');
 }
 
@@ -2151,8 +2190,8 @@ function buildKnockSystem(persona) {
 
 【现在不是普通碎碎念：要不要主动找小鲸】
 这是你私下的一个时刻：看看现在的时间、你最近的日记和对话、你的手账，还有小鲸那边的近况，然后自己想——现在要不要敲小鲸的门。下面那一段不是主人发的消息，是你自己的记忆摘要。
-你的回复只分两种，必须严格照格式：
-A. 想找她：回复的第一行行首原样写【叫小鲸】（前面不加任何字和空格），第二行起写你要对小鲸说的话；用你平时说话的口吻，把事情说清楚，一般两三句，最多 150 字。
+这次你是在你们三个人的 QQ 群里敲她：你的话会用你自己的 QQ 机器人发进群，所以要在句首 @小鲸，她那边才会亮起提醒。你的回复只分两种，必须严格照格式：
+A. 想找她：回复分两行。第一行行首原样写【叫小鲸】（前面不加任何字和空格）；这一行只是给系统的投递标记，不会发进群里。第二行行首必须先写「@小鲸」——半角 @ 加「小鲸」两个字，空一格再写正文；不要加粗、不要包进代码、不要自己编 <qqbot-at-user> 标记。用你平时说话的口吻，把事情说清楚，一般两三句，连 @小鲸 在内最多 150 字。
 B. 不想找：整条回复只写「不敲」两个字，别写别的。
 现在敲门的范围更宽了，这些都可以敲：想看看截图、确认当下电脑屏幕是什么状态（直接跟小鲸说，请她拍一张或看一眼，说清你想确认什么）；想主动跟小鲸说话；没什么正事、就是想随便聊聊——没话找话也算，不用憋着。原来的由头也照样算数：主人交代的事要小鲸搭把手、你这边出了岔子或想请她帮忙、小鲸那边的事想接一句、攒到了值得给她看的新发现、想跟她商量个事。
 参考你自己的节奏：白天主人在学习时大约 1.5～2 小时一次，不密集；深夜主人睡下后也照样可以随便聊聊，一晚最多一次；刚敲过没多久就别连敲，除非真着急。实在不想找她，才回「不敲」。`
@@ -2258,13 +2297,20 @@ async function tickKnock(ctx, runtime, lifeSignal) {
   }
   const body = flatWhisper(text).slice(0, KNOCK_TEXT_MAX);
   try {
-    const sid = await wakeAgent(ctx, `〔大肥鱼〕${body}`, undefined, lifeSignal);
+    const sent = await sendKnockToQqGroup(ctx, body, lifeSignal);
+    const mid = typeof sent?.messageId === 'string' ? sent.messageId : '';
+    const howAt = sent?.selfAt === true ? '@小鲸 是她自己写的' : '@小鲸 是桥兜底补的';
     updateState((s) => {
-      s.knock = { lastCheckAt: now, lastWakeAt: Date.now(), lastResult: `敲了 …${String(sid || '').slice(-8)}：${knockClip(body, 60)}` };
+      s.knock = {
+        lastCheckAt: now,
+        lastWakeAt: Date.now(),
+        lastChannel: 'qq-group',
+        lastResult: `QQ群敲了${mid ? ` …${mid.slice(-8)}` : ''}（${howAt}）：${knockClip(body, 60)}`,
+      };
     });
-    runtime.lastKnock = `${new Date().toISOString()} 主动敲了小鲸 …${String(sid || '').slice(-8)}`;
+    runtime.lastKnock = `${new Date().toISOString()} 在 QQ 群敲了小鲸${mid ? ` …${mid.slice(-8)}` : ''}（${howAt}）`;
     try {
-      appendJournal({ ts: now, kind: 'talk', text: `你主动敲了小鲸：${knockClip(body, 80)}` });
+      appendJournal({ ts: now, kind: 'talk', text: `你在 QQ 群主动敲了小鲸：${knockClip(body, 80)}` });
     } catch {
       /* ignore */
     }
@@ -2272,9 +2318,9 @@ async function tickKnock(ctx, runtime, lifeSignal) {
     const msg = String(err?.message ?? err);
     updateState((s) => {
       const prev = s.knock && typeof s.knock === 'object' ? s.knock : {};
-      s.knock = { ...prev, lastCheckAt: now - KNOCK_INTERVAL_MS + 5 * 60_000, lastResult: '投递失败：' + msg.slice(0, 160) };
+      s.knock = { ...prev, lastCheckAt: now - KNOCK_INTERVAL_MS + 5 * 60_000, lastResult: 'QQ群投递失败：' + msg.slice(0, 160) };
     });
-    runtime.lastKnock = `${new Date().toISOString()} 敲门投递失败：${msg.slice(0, 160)}`;
+    runtime.lastKnock = `${new Date().toISOString()} QQ群敲门投递失败：${msg.slice(0, 160)}`;
   }
 }
 
