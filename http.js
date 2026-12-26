@@ -173,7 +173,7 @@ export async function callPet(ctx, { method, path, query, body, timeoutMs = 15_0
 }
 
 /**
- * 把大肥鱼的主动敲门交给同进程的 dsh-qq-bots：用它自己的 QQ 机器人在三人小群里
+ * 把大肥鱼的主动敲门交给同进程的 dsh-bots-chart（原 dsh-qq-bots）：用它自己的 QQ 机器人在三人小群里
  * 真 @小鲸。走宿主已认证的本机路由（和设置页同一套 launch-token → cookie），
  * 不经过小鲸的 DSH 会话，也不写两份。QQ 不可用时直接抛错，由 tickKnock 记账，不静默双投。
  */
@@ -188,7 +188,7 @@ export async function sendKnockToQqGroup(ctx, text, targets, signal) {
     /* 换不到就匿名请求，让 401 显式报出来 */
   }
   if (cookie) headers.cookie = cookie;
-  const res = await fetch(`${origin}/dsh-qq-bots/api/group-proactive`, {
+  const res = await fetch(`${origin}/dsh-bots-chart/api/group-proactive`, {
     method: 'POST',
     headers,
     // targets 只作她漏写 @ 时的兜底；正文里她自己写的 @小鲸 / @主人 优先。

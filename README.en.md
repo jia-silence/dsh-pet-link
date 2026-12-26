@@ -36,9 +36,9 @@ As of 3.0 the package is independently named `dsh-pet-harness` (formerly `dsh-pe
 ### What runs by itself in the background
 
 - **Reverse wake-ups and trio mode**: polls her new replies and forwards them to XiaoJing in `smart` / `all` / `off` mode, with session pinning, cooldown, deduplication, and QQ proactive-message loop protection.
-- **Notebook, journal, and proactive check-ins**: parses to-do / note / done markers in her replies, keeps an event journal for her, and when conditions are met gives her context to decide whether to speak in the three-person QQ group and whom to address (`【叫小鲸】`, `【叫主人】`, `【叫你们】`, or stay quiet). A leading `@小鲸`, `@主人`, or both are turned into real QQ mentions by `dsh-qq-bots` 1.1.0+. If QQ is unavailable the failure is recorded, without silently falling back to a DSH session.
+- **Notebook, journal, and proactive check-ins**: parses to-do / note / done markers in her replies, keeps an event journal for her, and when conditions are met gives her context to decide whether to speak in the three-person QQ group and whom to address (`【叫小鲸】`, `【叫主人】`, `【叫你们】`, or stay quiet). A leading `@小鲸`, `@主人`, or both are turned into real QQ mentions by `dsh-bots-chart` 1.2.0+. If QQ is unavailable the failure is recorded, without silently falling back to a DSH session.
 - **Settings UI**: DSH Settings → 大肥鱼连线 switches trio mode, event notifications, health reminders, eyes, and the pinned session, and shows current state and recent errors. "Event notifications" in the UI is the notify switch of `harness_control`.
-- **QQ transport lives in its own plugin**: QQ login, private/group messaging, and `pet_qq_send` live in [dsh-qq-bots](https://github.com/jia-silence/dsh-qq-bots). This package only optionally calls its proactive group-message endpoint for check-ins.
+- **QQ transport lives in its own plugin**: QQ login, private/group messaging, and `pet_qq_send` live in [dsh-bots-chart](https://github.com/jia-silence/dsh-bots-chart) (formerly `dsh-qq-bots`). This package only optionally calls its proactive group-message endpoint for check-ins.
 
 ### Upgrading from 2.x
 
@@ -50,7 +50,7 @@ As of 3.0 the package is independently named `dsh-pet-harness` (formerly `dsh-pe
 
 **Install**
 
-1. Use DSH Desktop (this release targets 0.3.x) with the dsh-pet plugin installed. Screen viewing requires a working local Python. For QQ group check-ins, also install and enable `dsh-qq-bots` 1.1.0 or newer and have the pet claim the three-person group; everything else works without it.
+1. Use DSH Desktop (this release targets 0.3.x) with the dsh-pet plugin installed. Screen viewing requires a working local Python. For QQ group check-ins, also install and enable `dsh-bots-chart` 1.2.0 or newer and have the pet claim the three-person group; everything else works without it.
 2. The plugin has no third-party npm dependencies; clone or copy this directory locally.
 3. In DSH plugin management, install and enable the local directory `04-插件/plugins/dsh-pet-harness` as a bundle (remove the old `dsh-pet-link` first). Manually, add `"dsh-pet-harness": "file:D:/your/path/dsh-pet-harness"` to `dependencies` in the profile's `package.json` and enable the bundle.
 4. Restart DSH. You should see nine tools (`dafeiyu_*` × 8 plus `harness_control`), and the settings page 大肥鱼连线 should still open.
