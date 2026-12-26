@@ -1,5 +1,12 @@
 # dsh-pet-link 变更清单（GPT 审查后修复）
 
+## 2.3.0（2026-12-26）
+
+- 主动敲门改为**大肥鱼自己选 @ 谁**：提示词与 `main-config.jsonc` 人设同步为四种格式——`【叫小鲸】`／`【叫主人】`／`【叫你们】`（两个都叫）／整条只写「不敲」；对应正文句首分别写 `@小鲸`、`@主人`、`@小鲸 @主人`（顺序不限），标记只给系统看、不发进群
+- 新增 `parseKnockReply()`：严格区分 knock / skip / invalid；正文原样保留（不再经 `flatWhisper` 处理），只剥投递标记。只有空标记或格式错的回复不会误投
+- `sendKnockToQqGroup()` 向 `dsh-qq-bots` 的群主动接口多传 `targets`（peer/owner），仅作她漏写 @ 时的兜底；成功记账以桥回的 `mentioned` / `fallback` 为准，`knock.lastTargets`、`lastMentioned`、`lastResult`、runtime 与事件日记都写清真 @ 了谁
+- 依赖 `dsh-qq-bots` 1.1.0+（多收件人 mention、`mentioned/fallback` 应答）；新增 `test-knock.mjs` 3 项测试；版本 2.2.1 → 2.3.0
+
 ## 2.2.1（2026-12-24）
 
 - 主动敲门改走 QQ 群：`tickKnock` 不再把 `〔大肥鱼〕…` 投进小鲸的 DSH 会话，而是带着宿主的认证 cookie 调用同机 `dsh-qq-bots` 的 `POST /dsh-qq-bots/api/group-proactive`，由大肥鱼自己的 QQ 机器人在已认领的三人小群里发消息并真 @小鲸

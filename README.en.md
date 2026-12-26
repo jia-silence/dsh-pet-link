@@ -1,6 +1,6 @@
 # dsh-pet-link
 
-[中文](README.md) · Version 2.2.1
+[中文](README.md) · Version 2.3.0
 
 ## Features
 
@@ -8,7 +8,7 @@ Connects the desktop pet "Da Fei Yu" to DSH without forking the pet. It uses onl
 
 - **13 agent tools**: `pet_say`, `pet_chat` (uses the pet's persona and memory), `pet_state`, `pet_inbox`, `pet_journal`, `pet_trio` (trio mode), `pet_pin`, `pet_ring`, `pet_intent`, `pet_health`, `pet_eye`, `pet_notify`, and `pet_link_info`.
 - **Reverse wake-ups and trio mode**: reads new pet replies and forwards them to the main agent using `smart` (only messages starting with `【叫小鲸】`), `all`, or `off`, with session pinning, cooldowns, and deduplication.
-- **Notes, journal, and proactive check-ins**: turns pet replies into to-do / note / done actions, keeps an event journal for the pet, and lets the pet start a context-aware conversation with the main agent when conditions are met. With `dsh-qq-bots` 1.0.1+ installed and the small group claimed, check-ins are sent by the pet's own QQ bot with a real @小鲸 mention; if QQ is unavailable the failure is recorded, without silently falling back to a DSH session.
+- **Notes, journal, and proactive check-ins**: turns pet replies into to-do / note / done actions, keeps an event journal for the pet, and lets the pet start a context-aware conversation with the main agent when conditions are met. It asks the pet whether to speak in the three-person QQ group and whom to address: `【叫小鲸】` (peer only), `【叫主人】` (owner only), `【叫你们】` (both), or `不敲` (stay quiet). A leading `@小鲸`, `@主人`, or both in her message are turned into real QQ mentions by `dsh-qq-bots` 1.1.0+. If QQ is unavailable the failure is recorded, without silently falling back to a DSH session.
 - **Settings UI**: DSH Settings → 大肥鱼连线 controls trio mode, event notifications, health reminders, the pet's eyes, and pinned sessions, and shows recent errors.
 - **QQ transport lives in its own plugin**: QQ login, private/group messaging, and `pet_qq_send` all live in [dsh-qq-bots](https://github.com/jia-silence/dsh-qq-bots). This plugin no longer embeds a bot; it only optionally calls that plugin's proactive group-message endpoint for check-ins.
 
@@ -16,7 +16,7 @@ Connects the desktop pet "Da Fei Yu" to DSH without forking the pet. It uses onl
 
 **Install**
 
-1. Use DSH Desktop (this release targets 0.3.x) with the dsh-pet plugin installed. Screen viewing requires a working local Python. For QQ group check-ins, also install and enable `dsh-qq-bots` 1.0.1 or newer and have the pet claim the three-person group; everything else works without it.
+1. Use DSH Desktop (this release targets 0.3.x) with the dsh-pet plugin installed. Screen viewing requires a working local Python. For QQ group check-ins, also install and enable `dsh-qq-bots` 1.1.0 or newer and have the pet claim the three-person group; everything else works without it.
 2. Clone the repository (the plugin has no third-party npm dependencies):
 
    ```powershell

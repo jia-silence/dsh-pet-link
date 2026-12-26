@@ -1,7 +1,7 @@
 {
   "name": "dsh-pet-link",
-  "version": "2.2.1",
-  "description": "把桌宠大肥鱼接进 DSH：13 个 agent 工具 + 反向唤醒 + 三人行 + 手账（待办/笔记/完成）+ 主动敲门（可选经 dsh-qq-bots 发到 QQ 群并真 @小鲸）+ 设置页 GUI，不 fork 宿主。",
+  "version": "2.3.0",
+  "description": "把桌宠大肥鱼接进 DSH：13 个 agent 工具 + 反向唤醒 + 三人行 + 手账（待办/笔记/完成）+ 主动敲门（可选经 dsh-qq-bots 发到 QQ 群，由她自主选择真 @小鲸、@主人或两个都@）+ 设置页 GUI，不 fork 宿主。",
   "type": "module",
   "main": "index.js",
   "exports": {

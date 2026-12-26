@@ -254,7 +254,7 @@ async function callPet(ctx, { method, path, query, body, timeoutMs = 15_000, sig
  * 真 @小鲸。走宿主已认证的本机路由（和设置页同一套 launch-token → cookie），
  * 不经过小鲸的 DSH 会话，也不写两份。QQ 不可用时直接抛错，由 tickKnock 记账，不静默双投。
  */
-async function sendKnockToQqGroup(ctx, text, signal) {
+async function sendKnockToQqGroup(ctx, text, targets, signal) {
   const origin = resolveOrigin(ctx);
   if (!origin) throw new Error('敲门：webServer 服务不可用，拿不到本机端口');
   const headers = { 'content-type': 'application/json' };
@@ -268,7 +268,8 @@ async function sendKnockToQqGroup(ctx, text, signal) {
   const res = await fetch(`${origin}/dsh-qq-bots/api/group-proactive`, {
     method: 'POST',
     headers,
-    body: JSON.stringify({ text }),
+    // targets 只作她漏写 @ 时的兜底；正文里她自己写的 @小鲸 / @主人 优先。
+    body: JSON.stringify(Array.isArray(targets) && targets.length ? { text, targets } : { text }),
     redirect: 'error',
     signal: combineSignals(25_000, signal),
   });
@@ -1969,6 +1970,35 @@ const KNOCK_MIN_GAP_MS = 20 * 60_000;
 const KNOCK_TZ = 'America/Toronto';
 const KNOCK_TEXT_MAX = 300;
 
+/** 主动敲门四个投递标记里的前三个分别想叫谁；「不敲」不进这里。 */
+export const KNOCK_TARGETS = Object.freeze({
+  叫小鲸: Object.freeze(['peer']),
+  叫主人: Object.freeze(['owner']),
+  叫你们: Object.freeze(['peer', 'owner']),
+});
+
+/**
+ * 解析大肥鱼对「这次敲不敲、想叫谁」的回答。
+ *   【叫小鲸】\n@小鲸 …   → 只想找小鲸
+ *   【叫主人】\n@主人 …   → 只想找主人
+ *   【叫你们】\n@小鲸 @主人 … → 两个都叫
+ *   「不敲」                → 这次不敲
+ * 返回 { action:'knock', marker, targets, body } / { action:'skip' } / { action:'invalid', reason }。
+ * 标记只认整条回复开头的方括号形式；正文原样保留（含她自己写的 @），交给 QQ 桥转真 mention。
+ */
+export function parseKnockReply(reply) {
+  const raw = String(reply ?? '')
+    .replace(/\r\n?/g, '\n')
+    .trim();
+  if (!raw) return { action: 'invalid', reason: '空回复' };
+  if (/^(?:【\s*不敲\s*】|不敲)[。.!！~～…]*$/u.test(raw)) return { action: 'skip' };
+  const m = raw.match(/^[ \t]*【\s*(叫小鲸|叫主人|叫你们)\s*】[ \t]*(?:\n[ \t]*)?([\s\S]*)$/u);
+  if (!m) return { action: 'invalid', reason: '开头不是四种约定标记之一' };
+  const body = m[2].trim();
+  if (!body) return { action: 'invalid', reason: '只有投递标记，没有正文' };
+  return { action: 'knock', marker: m[1], targets: [...KNOCK_TARGETS[m[1]]], body };
+}
+
 /** 去掉 JSONC 的 // 与 /* *\/ 注释和尾逗号（字符串里的不动）。 */
 function stripJsoncText(raw) {
   const s = String(raw ?? '');
@@ -2178,23 +2208,26 @@ function buildKnockContext(now, sessions) {
   } catch {
     /* ignore */
   }
-  lines.push('现在要不要叫小鲸？想看她看一眼屏幕/想主动跟她说话/想随便聊聊都算数。你的回答会作为 QQ 群消息发给她；按约定的两种格式之一回答。');
+  lines.push('现在要不要在你们三人的 QQ 群里主动开口？想请小鲸看一眼屏幕、想找小鲸或主人说话、想随便聊聊都算数。这次 @ 谁由你自己选：只想叫小鲸就写【叫小鲸】，只想叫主人就写【叫主人】，两个都叫就写【叫你们】，不想开口就只写「不敲」。你的回答会用你自己的 QQ 机器人发进群；严格按约定的四种格式之一回答。');
   return lines.join('\n');
 }
 
-function buildKnockSystem(persona) {
+export function buildKnockSystem(persona) {
   const base = String(persona || '').trim() || '你是「大肥鱼」，一只住在电脑里的桌宠。';
   return (
     base +
     `
 
-【现在不是普通碎碎念：要不要主动找小鲸】
-这是你私下的一个时刻：看看现在的时间、你最近的日记和对话、你的手账，还有小鲸那边的近况，然后自己想——现在要不要敲小鲸的门。下面那一段不是主人发的消息，是你自己的记忆摘要。
-这次你是在你们三个人的 QQ 群里敲她：你的话会用你自己的 QQ 机器人发进群，所以要在句首 @小鲸，她那边才会亮起提醒。你的回复只分两种，必须严格照格式：
-A. 想找她：回复分两行。第一行行首原样写【叫小鲸】（前面不加任何字和空格）；这一行只是给系统的投递标记，不会发进群里。第二行行首必须先写「@小鲸」——半角 @ 加「小鲸」两个字，空一格再写正文；不要加粗、不要包进代码、不要自己编 <qqbot-at-user> 标记。用你平时说话的口吻，把事情说清楚，一般两三句，连 @小鲸 在内最多 150 字。
-B. 不想找：整条回复只写「不敲」两个字，别写别的。
-现在敲门的范围更宽了，这些都可以敲：想看看截图、确认当下电脑屏幕是什么状态（直接跟小鲸说，请她拍一张或看一眼，说清你想确认什么）；想主动跟小鲸说话；没什么正事、就是想随便聊聊——没话找话也算，不用憋着。原来的由头也照样算数：主人交代的事要小鲸搭把手、你这边出了岔子或想请她帮忙、小鲸那边的事想接一句、攒到了值得给她看的新发现、想跟她商量个事。
-参考你自己的节奏：白天主人在学习时大约 1.5～2 小时一次，不密集；深夜主人睡下后也照样可以随便聊聊，一晚最多一次；刚敲过没多久就别连敲，除非真着急。实在不想找她，才回「不敲」。`
+【现在不是普通碎碎念：要不要在三人 QQ 群里主动开口】
+这是你私下的一个时刻：看看现在的时间、你最近的日记和对话、你的手账，还有小鲸那边的近况，然后自己想——现在要不要主动说话、想叫谁。下面那一段不是主人发的消息，是你自己的记忆摘要。
+这次你是在你们三个人的 QQ 群里开口：你的话会用你自己的 QQ 机器人发进群。@ 谁是这次由你选的——可以只叫小鲸，可以只叫主人，也可以两个都叫；不是每次都非得叫小鲸，也不是每次都得两个一起。写了谁的 @，谁那边才会亮起提醒。你的回复只分四种，必须严格照格式：
+A. 只想叫小鲸：第一行行首原样写【叫小鲸】（前面不加字）。第二行行首写「@小鲸」，空一格再写正文。
+B. 只想叫主人：第一行行首原样写【叫主人】。第二行行首写「@主人」，空一格再写正文。
+C. 两个都想叫：第一行行首原样写【叫你们】。第二行行首写「@小鲸 @主人」，中间空一格，再空一格写正文（两枚 @ 先后顺序不限）。
+D. 这次不敲：整条回复只写「不敲」，别写别的。
+格式细则：第一行整行只有方括号里的投递标记，只是给系统看的，不会发进群里；第二行顶格写正文，必须用半角 @ 加名字，不要加粗、不要包进代码、不要自己编 <qqbot-at-user> 标记。标记写谁、正文就 @ 谁；别标着【叫主人】却在正文里 @小鲸。用你平时说话的口吻，把事情说清楚，一般两三句，正文连同 @ 在内最多 150 字。
+@主人是直接提醒主人本人看这条消息，不是叫小鲸转告；@小鲸是提醒小鲸。想请小鲸看一眼屏幕截图、确认当下电脑屏幕是什么状态（说清想确认什么）；想主动跟小鲸说话；没什么正事、就是想随便聊聊——没话找话也算，不用憋着；原来的由头也照样算数：主人交代的事要小鲸搭把手、你这边出了岔子或想请她帮忙、小鲸那边的事想接一句、攒到了值得给她看的新发现、想跟她商量个事。想找主人本身（报个信、问声好、说说你这边的事）也可以直接选 B 或 C。
+参考你自己的节奏：白天主人在学习时大约 1.5～2 小时一次，不密集；深夜主人睡下后也照样可以随便聊聊，一晚最多一次；刚敲过没多久就别连敲，除非真着急。实在不想开口，才回「不敲」。`
   );
 }
 
@@ -2286,31 +2319,45 @@ async function tickKnock(ctx, runtime, lifeSignal) {
     return;
   }
   const text = String(reply || '').trim();
-  if (!WAKE_AT_START_RE.test(text)) {
+  const parsed = parseKnockReply(text);
+  if (parsed.action !== 'knock') {
     const why = text ? knockClip(text, 60) : '（空回复）';
+    const label = parsed.action === 'skip' ? '不敲' : `没按格式（${parsed.reason}），这次不敲`;
     updateState((s) => {
       const prev = s.knock && typeof s.knock === 'object' ? s.knock : {};
-      s.knock = { ...prev, lastCheckAt: now, lastResult: '不敲：' + why };
+      s.knock = { ...prev, lastCheckAt: now, lastResult: `${label}：${why}` };
     });
-    runtime.lastKnock = `${new Date().toISOString()} 不敲（${why}）`;
+    runtime.lastKnock = `${new Date().toISOString()} ${label}（${why}）`;
     return;
   }
-  const body = flatWhisper(text).slice(0, KNOCK_TEXT_MAX);
+  // 正文原样交出去（保留她自己写的开头 @ 给 QQ 桥转真 mention）；投递标记已在解析时剥掉。
+  const body = parsed.body.slice(0, KNOCK_TEXT_MAX);
   try {
-    const sent = await sendKnockToQqGroup(ctx, body, lifeSignal);
+    const sent = await sendKnockToQqGroup(ctx, body, parsed.targets, lifeSignal);
     const mid = typeof sent?.messageId === 'string' ? sent.messageId : '';
-    const howAt = sent?.selfAt === true ? '@小鲸 是她自己写的' : '@小鲸 是桥兜底补的';
+    const mentioned =
+      sent?.mentioned && typeof sent.mentioned === 'object'
+        ? { peer: sent.mentioned.peer === true, owner: sent.mentioned.owner === true }
+        : { peer: sent?.selfAt === true, owner: false };
+    const fallback = sent?.fallback === true;
+    const whoAt = [mentioned.peer ? '小鲸' : null, mentioned.owner ? '主人' : null].filter(Boolean).join('、') || '（没人）';
+    const wanted = parsed.targets.includes('owner')
+      ? parsed.targets.includes('peer') ? '小鲸和主人' : '主人'
+      : '小鲸';
+    const howAt = fallback ? `正文没写 @，按她选的${wanted}兜底 @ 了${whoAt}` : `她自己写了 @，真 @ 了${whoAt}`;
     updateState((s) => {
       s.knock = {
         lastCheckAt: now,
         lastWakeAt: Date.now(),
         lastChannel: 'qq-group',
+        lastTargets: parsed.targets,
+        lastMentioned: mentioned,
         lastResult: `QQ群敲了${mid ? ` …${mid.slice(-8)}` : ''}（${howAt}）：${knockClip(body, 60)}`,
       };
     });
-    runtime.lastKnock = `${new Date().toISOString()} 在 QQ 群敲了小鲸${mid ? ` …${mid.slice(-8)}` : ''}（${howAt}）`;
+    runtime.lastKnock = `${new Date().toISOString()} 在 QQ 群主动开口${mid ? ` …${mid.slice(-8)}` : ''}（${howAt}）`;
     try {
-      appendJournal({ ts: now, kind: 'talk', text: `你在 QQ 群主动敲了小鲸：${knockClip(body, 80)}` });
+      appendJournal({ ts: now, kind: 'talk', text: `你在 QQ 群主动敲门（${howAt}）：${knockClip(body, 80)}` });
     } catch {
       /* ignore */
     }
