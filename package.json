@@ -1,7 +1,7 @@
 {
-  "name": "dsh-pet-link",
-  "version": "2.3.0",
-  "description": "把桌宠大肥鱼接进 DSH：13 个 agent 工具 + 反向唤醒 + 三人行 + 手账（待办/笔记/完成）+ 主动敲门（可选经 dsh-qq-bots 发到 QQ 群，由她自主选择真 @小鲸、@主人或两个都@）+ 设置页 GUI，不 fork 宿主。",
+  "name": "dsh-pet-harness",
+  "version": "3.0.0",
+  "description": "把桌宠大肥鱼接进 DSH：9 个工具（递话、聊天、看状态、翻聊天与日记、共享心愿账本、健康提醒、眼睛，以及总控 harness_control）+ 反向唤醒（三人行）+ 手账 + 主动敲门（可选经 dsh-qq-bots 发到 QQ 群）+ 设置页 GUI。不 fork 宿主。",
   "type": "module",
   "main": "index.js",
   "exports": {
@@ -11,6 +11,12 @@
   },
   "files": [
     "index.js",
+    "core.js",
+    "tools.js",
+    "http.js",
+    "state.js",
+    "screens.js",
+    "notify.js",
     "client.js",
     "settings-api.js",
     "intents.js",

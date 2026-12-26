@@ -7,7 +7,7 @@
  * - 结构严格校验，坏数据隔离 + 标记，等人明确 reset；
  * - 时区固定 America/Toronto，不跟机器本地时区漂。
  *
- * @module dsh-pet-link/intents
+ * @module dsh-pet-harness/intents
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -47,7 +47,7 @@ export function validateLedger(raw) {
   return { version: INTENT_VERSION, intents: raw.intents };
 }
 
-/** 坏账本标记：存在就禁止调度、禁止覆盖，直到 pet_intent action=reset。 */
+/** 坏账本标记：存在就禁止调度、禁止覆盖，直到 wish_ledger action=reset。 */
 export function errorMarkerPath(filePath) {
   return `${filePath}.error`;
 }

@@ -1,4 +1,20 @@
-# dsh-pet-link 变更清单（GPT 审查后修复）
+# dsh-pet-harness 变更清单（GPT 审查后修复）
+
+## 3.0.0（2026-12-26）
+
+彻底独立为一个新插件：包名 `dsh-pet-harness`、版本 3.0.0，面向连接器本身的工具从 13 个收到 9 个，名字改成日常说法；桌宠行为、三人行节奏、健康提醒、眼睛、主动敲门全部保留。
+
+- **工具瘦身 13 → 9**：
+  - 直接面向大肥鱼：`dafeiyu_say`（原 `pet_say`）、`dafeiyu_chat`（原 `pet_chat`）、`dafeiyu_state`（原 `pet_state`）、`dafeiyu_inbox`（原 `pet_inbox`）、`dafeiyu_journal`（原 `pet_journal`）、`dafeiyu_health`（原 `pet_health`）、`dafeiyu_eye`（原 `pet_eye`）
+  - 共用愿望账本：`wish_ledger`（原 `pet_intent`）
+  - 一个总控：`harness_control` 收进原 `pet_trio`（`status`/`trio-smart`/`trio-all`/`trio-off`）、`pet_notify`（`notify-on`/`notify-off`/`notify-test`）、`pet_pin`（`pin`/`unpin`）、`pet_ring`（`ring`）和 `pet_link_info`（`status`）
+  - 工具说明改写成「给不给模型看都说得通」的人话，写清消耗模型额度的只有 `dafeiyu_chat`，主动催聊不再堆在说明里
+- **真正拆成小模块**：从原来的 `core.js` / `tools.js` 两个大块拆出 `http.js`（桌宠 HTTP 调用与错误）＋ `state.js`（状态文件、默认值、旧文件回退、损坏隔离）＋ `screens.js`（看屏采集与敏感场景闸门）＋ `notify.js`（宿主事件气泡与统计）；`tools.js` 只放工具定义，`core.js` 只留编排和后台循环，`index.js` 只做装配与导出。不再依赖旧 `dsh-pet-link` 文件夹。
+- **状态无缝继承**：新包先读 `dsh-pet-harness.state.json`；不存在才只读回退旧的 `dsh-pet-link.state.json`（钉住会话、通知/健康/眼睛开关、三人行游标等照旧），第一次写入落到新文件，旧文件一个字节不改；删掉新文件会自动再读回旧文件。测试覆盖读取不创建文件、写入后新旧并存互不覆盖。兼容本地目录 `link:` 安装：源码不在 profile 的 `node_modules` 里时，会顺着各 profile 的插件链接回查真实 profile，状态不会掉到源码目录。
+- **设置页跟随改名**：同源接口 `/dsh-pet-harness/api/*`，界面、事件流、设置保存都换成新前缀；页面标题和说明同步，设置语义没变。
+- **文档**：中英 README 重写为 v3 功能简介、9 工具人话表、后台行为、2.x 改名对照与状态继承、安装卸载步骤；本包不再宣称直接收 QQ 消息（QQ 留在 `dsh-qq-bots`）。
+- **测试**：新增 `test-harness.mjs`（8 项：入口导出、`petIdOf` 默认值与非法值、`dafeiyu_state` 经 stub fetch 真走 execute、`wish_ledger` 只读 list 形状、9 工具名与说明无旧名、总控汇总与未知动作报错、旧状态继承、新旧并存优先新文件）；原 `test-intents.mjs` 全过；`test-knock.mjs` 3 项全过；`node --check` 与 ESLint `no-undef` / `no-unused-vars` 全部零问题。
+- **其他**：`dsh-qq-bots` 仍为可选依赖（群主动敲门需要 1.1.0+）；QQ 登录与收发仍是独立插件，本包没有 `pet_qq_send`。
 
 ## 2.3.0（2026-12-26）
 
@@ -17,7 +33,7 @@
 ## 2.2.0（2026-12-23）
 
 - 功能分离：多 QQ 机器人私聊 / 群聊 / 伙伴 bot @ 通道拆到独立插件 `dsh-qq-bots`；本插件移除 `qq-bridge.js` 与 `pet_qq_send` 工具，只保留桌宠桥接、三人行、手账、提醒与眼睛
-- 设置页、13 个 `pet_*` 工具与状态文件 `dsh-pet-link.state.json` 保持不变，升级后原有接线继续可用
+- 设置页、13 个 `pet_*` 工具与状态文件 `dsh-pet-harness.state.json` 保持不变，升级后原有接线继续可用
 - 文档重写：`README.md`（中文）与 `README.en.md`（英文）只保留「功能简介 / 功能」和「如何安装和卸载 / Install and uninstall」两部分；补齐英文 README 到 npm `files`
 
 ## 2.1.2（2026-12-23）
@@ -40,10 +56,10 @@
 
 ## 2.0.0（2026-12-21）
 
-- 新增设置页 GUI（自身插件，不 fork 宿主）：DSH **设置 → 大肥鱼连线**。`package.json` 增加 `dsh.client.platform: "web"` 与 `exports["./client"]`；新增 `client.js`，用 `window.__ModuleLoader__.load({ id: "dsh-pet-link", factory: (require) => … })` 懒加载，注册到宿主 `settings.section` 插槽（id `pet-link`、order 31、label「大肥鱼连线」）
+- 新增设置页 GUI（自身插件，不 fork 宿主）：DSH **设置 → 大肥鱼连线**。`package.json` 增加 `dsh.client.platform: "web"` 与 `exports["./client"]`；新增 `client.js`，用 `window.__ModuleLoader__.load({ id: "dsh-pet-harness", factory: (require) => … })` 懒加载，注册到宿主 `settings.section` 插槽（id `pet-harness`、order 31、label「大肥鱼连线」）
 - 页面内容：顶部状态总览（三人行/事件提醒/健康提醒/眼睛）+ 最近错误横幅；三人行三选一（智能/全部/关闭）；事件提醒开关与「发一条测试气泡」；健康提醒开关、立刻试一条、静音 2 小时；眼睛开关与「现在看一眼」；钉住会话下拉选择/取消钉住；接线信息（版本、本机地址、状态文件、刷新时间）
-- 新增 `settings-api.js`：`createSettingsHandler`、`registerSettingsRoute`、`SETTINGS_ROUTE = '/dsh-pet-link'`、`API_PREFIX`、`MAX_BODY_BYTES = 64*1024`；`index.js` 新增 `buildSettingsSnapshot`、`runSettingsAction`、`installSettingsUi`，通过宿主 `webServer.register({ kind:'prefix', path:'/dsh-pet-link', handler })` 挂载 `GET /dsh-pet-link/api/state` 与 `POST /dsh-pet-link/api/action`。动作白名单：`trio.set`、`notify.set`、`notify.test`、`health.set`、`health.test`、`health.mute`、`eye.set`、`eye.now`、`pin.set`、`pin.clear`
-- 界面与 13 个工具读写同一份插件状态与同一套函数；切换即时生效，无需重启。GUI 不新增任何导出/持久化格式，不改 `pet-link.state.json` 结构
+- 新增 `settings-api.js`：`createSettingsHandler`、`registerSettingsRoute`、`SETTINGS_ROUTE = '/dsh-pet-harness'`、`API_PREFIX`、`MAX_BODY_BYTES = 64*1024`；`index.js` 新增 `buildSettingsSnapshot`、`runSettingsAction`、`installSettingsUi`，通过宿主 `webServer.register({ kind:'prefix', path:'/dsh-pet-harness', handler })` 挂载 `GET /dsh-pet-harness/api/state` 与 `POST /dsh-pet-harness/api/action`。动作白名单：`trio.set`、`notify.set`、`notify.test`、`health.set`、`health.test`、`health.mute`、`eye.set`、`eye.now`、`pin.set`、`pin.clear`
+- 界面与 13 个工具读写同一份插件状态与同一套函数；切换即时生效，无需重启。GUI 不新增任何导出/持久化格式，不改 `pet-harness.state.json` 结构
 - 样式：自带 `pl-` 前缀 CSS，用 `--dsw-alias-*` 变量适配明暗主题；主色按钮/开关用固定蓝色 `--pl-accent` + 白字/白滑块（DSH 暗色主题的 `--dsw-alias-brand-primary` 是浅色，不能直接当填充底色配白字）；`useStyle` 在样式已存在时更新 `textContent`，支持重载热更新
 - 版本 1.9.0 → 2.0.0；工具数不变（13）；实机验证通过（设置页能读、开关切换 POST 成功并恢复原值）；`test-intents.mjs` 回归通过
 
@@ -55,7 +71,7 @@
 
 ## 1.8.0（2026-12-17）
 
-- 新增「主动敲门」：pet-link 每 60 秒轮询一次，到点（默认 45 分钟一次，两次敲醒之间至少隔 20 分钟）就用宿主的 `llm` 服务（当前默认模型，system=大肥鱼人设，temperature 1，单轮无工具）生成一次带上下文的「要不要主动找小鲸」判断（有会话在跑也照常判断，投递走 `wakeAgent` 的共用冷却）
+- 新增「主动敲门」：pet-harness 每 60 秒轮询一次，到点（默认 45 分钟一次，两次敲醒之间至少隔 20 分钟）就用宿主的 `llm` 服务（当前默认模型，system=大肥鱼人设，temperature 1，单轮无工具）生成一次带上下文的「要不要主动找小鲸」判断（有会话在跑也照常判断，投递走 `wakeAgent` 的共用冷却）
 - 上下文：当前时间（America/Toronto）、大肥鱼最近 8 条日记（journal.jsonl）、最近 6 条对话（memory.json）、未完成待办（todos.json）、笔记标题（notes.json）、未结意图（intents.json，xiaojing）、小鲸最近 5 个会话标题/时间（sessionController.list）
 - 输出约定：第一行行首带【叫小鲸】就 `wakeAgent(ctx, '〔大肥鱼〕'+正文)` 投进会话并记一条日记；只回「不敲」则只记状态；生成/投递失败 5 分钟后重试；首次启动只锚定 lastCheckAt 不生成
 - 状态文件增加 `knock:{lastCheckAt,lastWakeAt,lastResult}`；`pet_link_info` 增加 `lastKnock` 字段；运行状态 `runtime.lastKnock`
@@ -89,7 +105,7 @@
 
 ## 1.3.0（2026-12-14）
 
-- 手账：大肥鱼在对话回复或碎碎念里单独起一行写 `【待办】内容` / `【笔记】标题：正文`，pet-link 新循环 `pollNotebook`（10s，读 memory.json 新 assistant 消息，签名游标+失败不推进）与 `pollWhisper`（读 /state 新 say）解析后 POST 到 dsh-pet 的 `/todos`、`/notes` 替她写进面板；`notebookSeen` 按内容 24h 去重、`notebookInFlight` 防两循环并发重复；单段最多 5 条
+- 手账：大肥鱼在对话回复或碎碎念里单独起一行写 `【待办】内容` / `【笔记】标题：正文`，pet-harness 新循环 `pollNotebook`（10s，读 memory.json 新 assistant 消息，签名游标+失败不推进）与 `pollWhisper`（读 /state 新 say）解析后 POST 到 dsh-pet 的 `/todos`、`/notes` 替她写进面板；`notebookSeen` 按内容 24h 去重、`notebookInFlight` 防两循环并发重复；单段最多 5 条
 - 放开叫铃：行首不带括号的「叫小鲸 …」也算按铃（WAKE_AT_START_RE），投递前用 stripWakePrefix 切掉裸前缀（源里 12-13 已改，本次随 1.3.0 一起发布到运行副本）
 - `pet_link_info` 增加最近手账结果字段 `lastNotebook`
 - 版本 1.2.0 → 1.3.0；工具数不变（14）
@@ -153,7 +169,7 @@
 - 健康测试隔离：ephemeral 不改 healthCheckedAt / nextAt。
 - 眼睛下次时间：max(上次看+间隔, 上次检测+重试)。
 - 截图临时文件：每次独立 mkdtemp 目录，finally 删整目录；probe stdout 上限 1MB。
-- profile 回退：os.tmpdir()/dsh-pet-link-state。
+- profile 回退：os.tmpdir()/dsh-pet-harness-state。
 - 通知：先占节流坑再发，路径脱敏。
 - pet_walk：speed 参与折算（平台约 85px/s 上限，可调慢）。
 

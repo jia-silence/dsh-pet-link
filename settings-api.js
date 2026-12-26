@@ -1,15 +1,15 @@
 /**
- * dsh-pet-link 设置页的同源 HTTP 接口（v2.0.0）。
+ * dsh-pet-harness 设置页的同源 HTTP 接口。
  *
- * 只做「路由 + 读请求体 + 回 JSON」这点杂活；真正的状态读写和动作处理留在 index.js，
- * 和 13 个 agent 工具共用同一套函数和同一份 state，不另起一套配置。
+ * 只做「路由 + 读请求体 + 回 JSON」这点杂活；真正的状态读写和动作处理留在 core.js，
+ * 和 9 个 agent 工具共用同一套函数和同一份 state，不另起一套配置。
  *
  * 路由由宿主 webServer 挂在前缀 SETTINGS_ROUTE 下：
  *   GET  {SETTINGS_ROUTE}/api/state   读一份给界面看的状态快照
  *   POST {SETTINGS_ROUTE}/api/action  执行一个动作（body: { action, ... })
  */
 
-export const SETTINGS_ROUTE = '/dsh-pet-link';
+export const SETTINGS_ROUTE = '/dsh-pet-harness';
 const API_PREFIX = SETTINGS_ROUTE + '/api';
 const MAX_BODY_BYTES = 64 * 1024;
 
